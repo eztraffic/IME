@@ -282,8 +282,10 @@ public final class ZhuyinInputController: IMKInputController {
         client sender: Any!
     ) -> Bool {
         self.currentClient = sender
+        let isControl = flags.contains(.control)
+        let isControlSemicolon = isControl && !flags.contains(.command) && !flags.contains(.shift) && !flags.contains(.option) && (keyCode == 0x29 || characters == ";")
         // Pass-through standard command / control keyboard shortcuts (Cmd+C, Cmd+V, Cmd+A, etc.)
-        if flags.contains(.command) || flags.contains(.control) {
+        if flags.contains(.command) || (isControl && !isControlSemicolon) {
             if isSelectingCandidate {
                 candidateWindow.hide()
                 isSelectingCandidate = false
@@ -319,7 +321,7 @@ public final class ZhuyinInputController: IMKInputController {
         if isSelectingCandidate {
             // If punctuation key is pressed while candidate window is open:
             // Confirm currently highlighted candidate, close candidate window, then proceed to handle punctuation.
-            if let punctDef = PunctuationTable.lookup(keyCode: effectiveKeyCode, character: char, isShift: isShift, isOption: isOption) {
+            if let punctDef = PunctuationTable.lookup(keyCode: effectiveKeyCode, character: char, isShift: isShift, isOption: isOption, isControl: isControl) {
                 if let selected = candidateWindow.currentCandidate() {
                     applyCandidateSelection(selected, client: sender)
                 } else {
@@ -574,7 +576,7 @@ public final class ZhuyinInputController: IMKInputController {
         }
 
         // Check for macOS Punctuation Shortcuts
-        if let punctDef = PunctuationTable.lookup(keyCode: effectiveKeyCode, character: char, isShift: isShift, isOption: isOption) {
+        if let punctDef = PunctuationTable.lookup(keyCode: effectiveKeyCode, character: char, isShift: isShift, isOption: isOption, isControl: isControl) {
             // If in-flight Zhuyin components exist, finalize them (first tone)
             hasPendingEnglishSpace = false
             finalizeInFlightSyllableAtCursor()
@@ -1557,8 +1559,8 @@ public final class ZhuyinInputController: IMKInputController {
     public override func menu() -> NSMenu! {
         let menu = NSMenu()
 
-        // 1. Version title (simplified to "好注音 V1.0.2")
-        let titleItem = NSMenuItem(title: "好注音 V1.0.2", action: nil, keyEquivalent: "")
+        // 1. Version title (simplified to "好注音 V1.0.3")
+        let titleItem = NSMenuItem(title: "好注音 V1.0.3", action: nil, keyEquivalent: "")
         titleItem.isEnabled = false
         menu.addItem(titleItem)
 

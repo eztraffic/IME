@@ -206,5 +206,47 @@ final class MixedTypingTests: XCTestCase {
         XCTAssertEqual(decoded.bestText, "I am a student")
         XCTAssertEqual(decoded.candidates.first?.slotTexts, ["I ", "am ", "a ", "student"])
     }
+
+    func testLongUnknownEnglishWordsAutoCommitOnSpace() {
+        let composer = BopomofoComposer()
+        composer.isMixedModeEnabled = true
+        let engine = ZhuyinEngine.production()
+        engine.isMixedModeEnabled = true
+
+        // Brand/tech terms or typos absent from dictionary ("cloudflare", "cloudclare")
+        // have 5+ ASCII letters with overwrites and should auto-commit as English on Space.
+        for word in ["cloudflare", "cloudclare"] {
+            composer.clear()
+            composer.handleKeys("\(word) ")
+            let decoded = engine.decode(syllables: composer.completedSyllables, topK: 1)
+            XCTAssertEqual(decoded.bestText, word, "'\(word) ' should auto-commit as English")
+
+            let candidates = engine.candidatesWithSpan(for: composer.completedSyllables, startIndex: 0).map(\.text)
+            XCTAssertEqual(candidates.first, word, "Down-arrow menu for '\(word) ' should put raw English first")
+        }
+
+        // Mixed sentence with out-of-dictionary long English word
+        composer.clear()
+        composer.handleKeys("ji3m/4cloudflare ")
+        let decoded = engine.decode(syllables: composer.completedSyllables, topK: 1)
+        XCTAssertEqual(decoded.bestText, "我用cloudflare")
+    }
+
+    func testShortUnknownRawKeysOfferedInDownArrowCandidates() {
+        let composer = BopomofoComposer()
+        composer.isMixedModeEnabled = true
+        let engine = ZhuyinEngine.production()
+        engine.isMixedModeEnabled = true
+
+        // Short typo "fru " still defaults to Chinese (手機), but raw "fru" is available in Down Arrow candidates.
+        composer.handleKeys("g.3fru ")
+        let syllables = composer.completedSyllables
+        let decoded = engine.decode(syllables: syllables, topK: 1)
+        XCTAssertEqual(decoded.bestText, "手機")
+
+        let fruCandidates = engine.candidatesWithSpan(for: syllables, startIndex: 1).map(\.text)
+        XCTAssertTrue(fruCandidates.contains("fru"), "Down-arrow menu for 'fru ' should include raw English 'fru'")
+        XCTAssertEqual(EnglishWordRecognizer.shared.englishCandidates(for: "fru"), ["fru"])
+    }
 }
 

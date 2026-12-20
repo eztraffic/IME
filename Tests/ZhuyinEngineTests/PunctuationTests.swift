@@ -41,10 +41,11 @@ final class PunctuationTests: XCTestCase {
         let rightParen = PunctuationTable.lookup(keyCode: 0x1D, character: ")", isShift: true, isOption: false)
         XCTAssertEqual(rightParen?.primary, "）")
 
-        // Shift + - (_) -> ——
-        let dash = PunctuationTable.lookup(keyCode: 0x1B, character: "_", isShift: true, isOption: false)
-        XCTAssertEqual(dash?.primary, "——")
-        XCTAssertTrue(dash?.candidates.contains("—") ?? false)
+        // Shift + - (_) -> ＿
+        let underscore = PunctuationTable.lookup(keyCode: 0x1B, character: "_", isShift: true, isOption: false)
+        XCTAssertEqual(underscore?.primary, "＿")
+        XCTAssertTrue(underscore?.candidates.contains("——") ?? false)
+        XCTAssertTrue(underscore?.candidates.contains("—") ?? false)
 
         // Shift + 6 (^) -> ……
         let ellipsis = PunctuationTable.lookup(keyCode: 0x16, character: "^", isShift: true, isOption: false)
@@ -70,6 +71,23 @@ final class PunctuationTests: XCTestCase {
         // Shift + = (+) -> ＋
         let plus = PunctuationTable.lookup(keyCode: 0x18, character: "+", isShift: true, isOption: false)
         XCTAssertEqual(plus?.primary, "＋")
+    }
+
+    // MARK: - Control Combinations
+
+    func testControlPunctuationLookups() {
+        // Control + ; -> ； (Semicolon), even if character is a control character or nil
+        let semicolonByKeyCode = PunctuationTable.lookup(keyCode: 0x29, character: nil, isShift: false, isOption: false, isControl: true)
+        XCTAssertEqual(semicolonByKeyCode?.primary, "；")
+        XCTAssertTrue(semicolonByKeyCode?.candidates.contains("：") ?? false)
+
+        let semicolonByChar = PunctuationTable.lookup(keyCode: -1, character: ";", isShift: false, isOption: false, isControl: true)
+        XCTAssertEqual(semicolonByChar?.primary, "；")
+
+        // Other Control combinations must not trigger punctuation shortcuts
+        XCTAssertNil(PunctuationTable.lookup(keyCode: 0x2B, character: ",", isShift: false, isOption: false, isControl: true))
+        XCTAssertNil(PunctuationTable.lookup(keyCode: 0x29, character: ":", isShift: true, isOption: false, isControl: true))
+        XCTAssertNil(PunctuationTable.lookup(keyCode: 0x29, character: ";", isShift: false, isOption: true, isControl: true))
     }
 
     // MARK: - Option Combinations

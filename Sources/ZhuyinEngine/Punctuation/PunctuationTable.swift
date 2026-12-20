@@ -101,13 +101,24 @@ public enum PunctuationTable {
     ///   - character: Input character string.
     ///   - isShift: Whether the Shift modifier is pressed.
     ///   - isOption: Whether the Option (Alt) modifier is pressed.
+    ///   - isControl: Whether the Control modifier is pressed.
     /// - Returns: A matching `PunctuationDefinition`, or nil if the key is not a punctuation trigger.
     public static func lookup(
         keyCode: Int,
         character: Character?,
         isShift: Bool,
-        isOption: Bool
+        isOption: Bool,
+        isControl: Bool = false
     ) -> PunctuationDefinition? {
+        // 0. Control Combinations
+        if isControl {
+            // Control + ;: Fullwidth Semicolon (；)
+            if !isShift && !isOption && (keyCode == 0x29 || character == ";") {
+                return PunctuationDefinition(primary: "；", candidates: candidateMap["；"]!)
+            }
+            return nil
+        }
+
         // 1. Shift + Option Combinations
         if isShift && isOption {
             // Shift + Option + B: Symbol Palette
@@ -218,9 +229,9 @@ public enum PunctuationTable {
             if keyCode == 0x1D || character == ")" {
                 return PunctuationDefinition(primary: "）", candidates: candidateMap["）"]!)
             }
-            // Shift + - (_): Em Dash (——)
+            // Shift + - (_): Fullwidth Underscore (＿)
             if keyCode == 0x1B || character == "_" {
-                return PunctuationDefinition(primary: "——", candidates: candidateMap["——"]!)
+                return PunctuationDefinition(primary: "＿", candidates: candidateMap["＿"]!)
             }
             // Shift + = (+): Fullwidth Plus (＋)
             if keyCode == 0x18 || character == "+" {

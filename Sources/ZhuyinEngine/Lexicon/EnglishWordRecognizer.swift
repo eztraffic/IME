@@ -243,6 +243,12 @@ public final class EnglishWordRecognizer: @unchecked Sendable {
             if lower.count >= 4 && isRecognizedEnglishWord(lower) {
                 return preferredDefaultForm(for: lower, original: rawKeys)
             }
+            // A clean Zhuyin syllable uses at most 3 letter keys (initial + medial + rhyme);
+            // 5+ ASCII letters with overwrites almost certainly represent an out-of-dictionary English word
+            // (e.g. brand names or tech terms like "cloudflare", "cloudclare").
+            if lower.count >= 5 {
+                return rawKeys
+            }
             if lower.count == 3 && Self.curatedShortWords.contains(lower) {
                 if syllable.overwriteCount >= 2 || !hasExactChineseMatch || Self.canonicalCaseMap[lower] != nil || precededByEnglish {
                     return preferredDefaultForm(for: lower, original: rawKeys)
@@ -279,7 +285,9 @@ public final class EnglishWordRecognizer: @unchecked Sendable {
         let lower = rawKeys.lowercased()
         let hasUpper = containsUppercaseLetter(rawKeys)
 
-        guard hasUpper || isRecognizedEnglishWord(lower) else { return [] }
+        // Always offer raw keys as an English candidate even when absent from the dictionary,
+        // so Down Arrow can select it without switching input methods.
+        guard hasUpper || isRecognizedEnglishWord(lower) else { return [rawKeys] }
 
         var results = [String]()
         func appendUnique(_ str: String) {
