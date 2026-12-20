@@ -39,6 +39,7 @@ public final class ZhuyinEngine: @unchecked Sendable {
     public let trie: Trie
     public let latticeBuilder: LatticeBuilder
     public let decoder: ViterbiDecoder
+    public let reranker: TopKReranker
     public let userLexicon: UserLexicon
     /// Reverse lookup index mapping Chinese characters and words to Zhuyin syllables.
     public lazy var reverseLookup: ReverseZhuyinLookup = ReverseZhuyinLookup(lexicon: lexicon)
@@ -46,6 +47,8 @@ public final class ZhuyinEngine: @unchecked Sendable {
     public lazy var associativePredictor: AssociativePredictor = AssociativePredictor(lexicon: lexicon)
     /// Whether keyboard spatial model error tolerance is active during Viterbi decoding. Defaults to false.
     public var isSpatialToleranceEnabled: Bool = false
+    /// Whether second-pass Top-K reranking (Trigram LM + collocations + right-context preferences) is active. Defaults to true.
+    public var isRerankingEnabled: Bool = true
     /// Whether mixed Chinese-English typing (中英混打) is active during decoding and candidate generation. Defaults to false.
     public var isMixedModeEnabled: Bool = false
     /// Whether mixed Chinese-English-Numeric typing (中英數混打) is active. Defaults to false.
@@ -67,6 +70,7 @@ public final class ZhuyinEngine: @unchecked Sendable {
         self.trie = trie
         self.latticeBuilder = LatticeBuilder(trie: trie, lexicon: lexicon)
         self.decoder = ViterbiDecoder(lexicon: lexicon)
+        self.reranker = TopKReranker(lexicon: lexicon)
 
         let loadedUserLexicon = userLexicon ?? UserLexicon.load()
         self.userLexicon = loadedUserLexicon
@@ -113,9 +117,10 @@ public final class ZhuyinEngine: @unchecked Sendable {
         return success
     }
 
-    /// Injects learned words, homophone boosts, and bigram transitions from UserLexicon into in-memory Trie and Lexicon.
+    /// Injects learned words, bounded homophone boosts, decayed bigram/trigram transitions, and override penalties.
     private func applyUserLexicon(_ uLex: UserLexicon) {
         let snapshot = uLex.data
+        let now = Date()
 
         // 1. Ingest User Words
         for (_, entry) in snapshot.userWords {
@@ -133,61 +138,82 @@ public final class ZhuyinEngine: @unchecked Sendable {
             }
         }
 
-        // 2. Ingest Homophone adjustments (Global and Contextual)
-        // Note: Single-syllable decoding and CandidateWindow already prioritize recentHomophones/contextualHomophones directly.
-        // Keeping single-character unigram cost floor at 2.2 prevents two boosted single characters (e.g. 臨 + 進)
-        // from undercutting legitimate 2-character dictionary compounds (e.g. 鄰近) in full-sentence Viterbi decoding.
+        // 2. Ingest bounded global homophone adjustments (with time decay).
+        // Single-syllable decoding and CandidateWindow still prioritize recentHomophones directly as #1,
+        // so full-sentence Viterbi uses a gentle bounded relative discount to prevent a single click
+        // (e.g. picking 越 once) from globally hijacking a high-frequency character (e.g. 月 in 5月18日).
         for (sylRaw, wordsMap) in snapshot.globalHomophones {
+            let decay = UserLexicon.decayFactor(lastUsed: snapshot.globalHomophoneLastUsed[sylRaw], now: now)
             let syl = Syllable(parsing: sylRaw)
             let sylList = (syl != nil) ? [syl!] : nil
             for (word, count) in wordsMap {
-                let discount = min(2.0, 0.5 + 0.25 * log(Double(count + 1)))
-                lexicon.boostWordCost(word: word, discount: discount, floor: 2.2)
+                let discount = min(0.6, 0.22 * log(Double(count + 1))) * decay
+                lexicon.boostWordCostRelative(word: word, discount: discount, maxDiscount: 0.6, floor: 1.8)
                 if let newCost = lexicon.unigramCosts[word] {
                     trie.updateWordCost(word, for: sylList, newCost: newCost)
                 }
             }
-            if let topWord = snapshot.recentHomophones[sylRaw]?.first {
-                lexicon.boostWordCost(word: topWord, discount: 1.5, floor: 2.2)
-                if let newCost = lexicon.unigramCosts[topWord] {
-                    trie.updateWordCost(topWord, for: sylList, newCost: newCost)
-                }
-            }
         }
 
+        // 3. Ingest contextual homophone adjustments with bounded relative discount (no 4.0 backoff cliff)
         for (ctxKey, wordsMap) in snapshot.contextualHomophones {
             let parts = ctxKey.split(separator: "#", maxSplits: 1).map(String.init)
             if parts.count == 2 {
                 let prevWord = parts[0]
                 for (word, count) in wordsMap {
-                    let discount = min(2.5, 0.8 + 0.3 * log(Double(count + 1)))
-                    lexicon.boostBigram(prev: prevWord, next: word, discount: discount, floor: 0.8)
+                    let decay = UserLexicon.decayFactor(lastUsed: snapshot.bigramLastUsed["\(prevWord)|\(word)"], now: now)
+                    let rawDiscount = (count <= 1) ? 0.45 : min(1.6, 0.45 + 0.45 * log(Double(count)))
+                    lexicon.boostBigramRelative(prev: prevWord, next: word, discount: rawDiscount * decay, maxDiscount: 1.6, floor: 0.8)
                 }
             }
         }
 
-        // 3. Ingest Bigram transitions
+        // 4. Ingest bigram transitions with bounded relative discount + time decay
+        // A single accidental selection (count == 1) only nudges by 0.45 nats (cannot overturn core words like 是 vs 事),
+        // while repeated intentional usage (count >= 2) ramps smoothly up to a capped 1.6 nat preference.
         for (key, count) in snapshot.bigramCounts {
             let parts = key.split(separator: "|", maxSplits: 1).map(String.init)
             if parts.count == 2 {
-                let discount = min(2.5, 0.8 + 0.3 * Double(count))
-                lexicon.boostBigram(prev: parts[0], next: parts[1], discount: discount, floor: 0.8)
+                let decay = UserLexicon.decayFactor(lastUsed: snapshot.bigramLastUsed[key], now: now)
+                let rawDiscount = (count <= 1) ? 0.45 : min(1.6, 0.45 + 0.45 * log(Double(count)))
+                lexicon.boostBigramRelative(prev: parts[0], next: parts[1], discount: rawDiscount * decay, maxDiscount: 1.6, floor: 0.8)
+            }
+        }
+
+        // 5. Ingest trigram transitions for Top-K second-pass reranking
+        for (key, count) in snapshot.trigramCounts {
+            let parts = key.split(separator: "|", maxSplits: 2).map(String.init)
+            if parts.count == 3 {
+                let rawDiscount = (count <= 1) ? 0.45 : min(1.5, 0.45 + 0.4 * log(Double(count)))
+                lexicon.boostTrigramRelative(prev2: parts[0], prev1: parts[1], next: parts[2], discount: rawDiscount, maxDiscount: 1.5, floor: 0.6)
+            }
+        }
+
+        // 6. Ingest mild negative-feedback penalties for user-rejected transitions
+        for (key, count) in snapshot.overridePenalties where count > 0 {
+            let parts = key.split(separator: "|", maxSplits: 1).map(String.init)
+            if parts.count == 2 {
+                let penalty = min(1.0, 0.35 * Double(count))
+                lexicon.addOverridePenalty(prev: parts[0], next: parts[1], penalty: penalty)
             }
         }
     }
 
     // MARK: - Dynamic Learning API
 
-    /// Records homophone selection by the user, with optional previous word context.
-    public func learnHomophoneSelection(syllable: Syllable, word: String, prevWord: String? = nil) {
-        userLexicon.recordHomophoneSelection(syllableRaw: syllable.raw, word: word, prevWord: prevWord)
-        lexicon.boostWordCost(word: word, discount: 3.0, floor: 2.2)
+    /// Records homophone selection by the user, with optional preceding and following context words.
+    public func learnHomophoneSelection(syllable: Syllable, word: String, prevWord: String? = nil, nextWord: String? = nil) {
+        userLexicon.recordHomophoneSelection(syllableRaw: syllable.raw, word: word, prevWord: prevWord, nextWord: nextWord)
+        // Mild bounded unigram nudge for full-sentence decoding; single-syllable #1 priority is handled by recentHomophones.
+        lexicon.boostWordCostRelative(word: word, discount: 0.35, maxDiscount: 0.6, floor: 1.8)
         if let newCost = lexicon.unigramCosts[word] {
             trie.updateWordCost(word, for: [syllable], newCost: newCost)
         }
         if let prev = prevWord, !prev.isEmpty, prev != Lexicon.sentenceStart {
-            lexicon.boostBigram(prev: prev, next: word, discount: 2.0, floor: 0.8)
             userLexicon.recordBigram(prev: prev, next: word)
+            let count = userLexicon.data.bigramCounts["\(prev)|\(word)"] ?? 1
+            let rawDiscount = (count <= 1) ? 0.45 : min(1.6, 0.45 + 0.45 * log(Double(count)))
+            lexicon.boostBigramRelative(prev: prev, next: word, discount: rawDiscount, maxDiscount: 1.6, floor: 0.8)
         }
     }
 
@@ -217,12 +243,24 @@ public final class ZhuyinEngine: @unchecked Sendable {
         trie.insertOrUpdate(entry)
     }
 
-    /// Learns a bigram transition between consecutive words.
+    /// Learns a bigram transition between consecutive words using bounded relative discounting.
     public func learnBigram(prev: String, next: String) {
         guard !prev.isEmpty, !next.isEmpty else { return }
         guard prev != Lexicon.sentenceStart, next != Lexicon.sentenceEnd else { return }
         userLexicon.recordBigram(prev: prev, next: next)
-        lexicon.boostBigram(prev: prev, next: next, discount: 1.5, floor: 0.8)
+        let count = userLexicon.data.bigramCounts["\(prev)|\(next)"] ?? 1
+        let rawDiscount = (count <= 1) ? 0.45 : min(1.6, 0.45 + 0.45 * log(Double(count)))
+        lexicon.boostBigramRelative(prev: prev, next: next, discount: rawDiscount, maxDiscount: 1.6, floor: 0.8)
+    }
+
+    /// Learns a trigram transition (`prev2 | prev1 | next`) for second-pass Top-K reranking.
+    public func learnTrigram(prev2: String, prev1: String, next: String) {
+        guard !prev2.isEmpty, !prev1.isEmpty, !next.isEmpty else { return }
+        guard next != Lexicon.sentenceEnd else { return }
+        userLexicon.recordTrigram(prev2: prev2, prev1: prev1, next: next)
+        let count = userLexicon.data.trigramCounts["\(prev2)|\(prev1)|\(next)"] ?? 1
+        let rawDiscount = (count <= 1) ? 0.45 : min(1.5, 0.45 + 0.4 * log(Double(count)))
+        lexicon.boostTrigramRelative(prev2: prev2, prev1: prev1, next: next, discount: rawDiscount, maxDiscount: 1.5, floor: 0.6)
     }
 
     /// Removes a user-learned word from `UserLexicon` and immediately reloads the in-memory Lexicon and Trie.
@@ -244,36 +282,65 @@ public final class ZhuyinEngine: @unchecked Sendable {
         guard !items.isEmpty else { return }
         guard !userLexicon.data.isLearningPaused else { return }
 
-        // 1. Learn individual homophone overrides with preceding context
+        // 1. Learn individual homophone overrides with both preceding and following context,
+        //    plus mild negative feedback against the rejected predicted character.
         for overrideIdx in userOverrides.keys.sorted() {
             guard let overrideWord = userOverrides[overrideIdx] else { continue }
             if overrideIdx < items.count, case .syllable(let syl) = items[overrideIdx] {
                 var prevText: String? = nil
+                var nextText: String? = nil
+                var predictedAtIdx: String? = nil
+
+                var runStart = overrideIdx
+                while runStart > 0, case .syllable = items[runStart - 1] {
+                    runStart -= 1
+                }
+                var runEnd = overrideIdx + 1
+                while runEnd < items.count, case .syllable = items[runEnd] {
+                    runEnd += 1
+                }
+                var runSyls: [Syllable] = []
+                for k in runStart..<runEnd {
+                    if case .syllable(let s) = items[k] {
+                        runSyls.append(s)
+                    }
+                }
+                let runDecoded = decode(syllables: runSyls, runId: runStart, topK: 1, updateHistory: false)
+                let decodedChars = runDecoded.candidates.first?.slotTexts ?? Array(runDecoded.bestText).map(String.init)
+                let offset = overrideIdx - runStart
+                if offset < decodedChars.count {
+                    predictedAtIdx = decodedChars[offset]
+                }
+
                 if overrideIdx > 0 {
                     if let prevOv = userOverrides[overrideIdx - 1] {
                         prevText = prevOv
-                    } else if case .syllable = items[overrideIdx - 1] {
-                        var runStart = overrideIdx - 1
-                        while runStart > 0, case .syllable = items[runStart - 1] {
-                            runStart -= 1
-                        }
-                        var runSyls: [Syllable] = []
-                        for k in runStart...(overrideIdx - 1) {
-                            if case .syllable(let s) = items[k] {
-                                runSyls.append(s)
-                            }
-                        }
-                        let decoded = decode(syllables: runSyls, runId: runStart, topK: 1, updateHistory: false)
-                        let chars = Array(decoded.bestText)
-                        let offset = (overrideIdx - 1) - runStart
-                        if offset < chars.count {
-                            prevText = String(chars[offset])
-                        }
+                    } else if case .syllable = items[overrideIdx - 1], offset > 0, offset - 1 < decodedChars.count {
+                        prevText = decodedChars[offset - 1]
                     } else if case .punctuation(let p) = items[overrideIdx - 1] {
                         prevText = p
                     }
                 }
-                learnHomophoneSelection(syllable: syl, word: overrideWord, prevWord: prevText)
+
+                if overrideIdx + 1 < items.count {
+                    if let nextOv = userOverrides[overrideIdx + 1] {
+                        nextText = nextOv
+                    } else if case .syllable = items[overrideIdx + 1], offset + 1 < decodedChars.count {
+                        nextText = decodedChars[offset + 1]
+                    } else if case .punctuation(let p) = items[overrideIdx + 1] {
+                        nextText = p
+                    }
+                }
+
+                learnHomophoneSelection(syllable: syl, word: overrideWord, prevWord: prevText, nextWord: nextText)
+
+                // Mild negative feedback when user corrected away from an auto-decoded character
+                if let prev = prevText, let rejected = predictedAtIdx, rejected != overrideWord, !rejected.isEmpty {
+                    userLexicon.recordOverridePenalty(prev: prev, rejected: rejected)
+                    if let penCount = userLexicon.data.overridePenalties["\(prev)|\(rejected)"], penCount > 0 {
+                        lexicon.addOverridePenalty(prev: prev, next: rejected, penalty: min(1.0, 0.35 * Double(penCount)))
+                    }
+                }
             }
         }
 
@@ -353,7 +420,7 @@ public final class ZhuyinEngine: @unchecked Sendable {
             }
         }
 
-        // 3. Learn bigrams ONLY for transitions involving user-selected words
+        // 3. Learn bigrams & trigrams ONLY for transitions involving user-selected words
         if itemWords.count >= 2 {
             for j in 0..<(itemWords.count - 1) {
                 let (w1, ov1) = itemWords[j]
@@ -361,6 +428,12 @@ public final class ZhuyinEngine: @unchecked Sendable {
                 // Only learn transition if user explicitly chose or modified at least one of the words
                 if ov1 || ov2 {
                     learnBigram(prev: w1, next: w2)
+                }
+                if j + 2 < itemWords.count {
+                    let (w3, ov3) = itemWords[j + 2]
+                    if ov1 || ov2 || ov3 {
+                        learnTrigram(prev2: w1, prev1: w2, next: w3)
+                    }
                 }
             }
         }
@@ -503,7 +576,17 @@ public final class ZhuyinEngine: @unchecked Sendable {
             isMixedModeEnabled: isMixedModeEnabled,
             initialPrecededByEnglish: precededByEnglish
         )
-        var candidates = decoder.decode(lattice: lattice, topK: topK)
+        let hasRerankSignals = (lexicon.staticLM?.trigramCount ?? 0) > 0
+            || !lexicon.trigramCosts.isEmpty
+            || !userLexicon.data.rightContextualHomophones.isEmpty
+        let shouldRerank = isRerankingEnabled && hasRerankSignals && effectiveSyllables.count >= 2
+        let internalTopK = shouldRerank ? max(topK, 12) : topK
+        var candidates = decoder.decode(lattice: lattice, topK: internalTopK)
+        if shouldRerank && candidates.count > 1 {
+            candidates = reranker.rerank(candidates: candidates, userLexicon: userLexicon, topK: topK)
+        } else if candidates.count > topK {
+            candidates = Array(candidates.prefix(topK))
+        }
 
         // For a single syllable, prioritize recently chosen homophone (unless auto-committed as English in mixed mode)
         let isSingleAutoEnglish: Bool = {
@@ -545,6 +628,7 @@ public final class ZhuyinEngine: @unchecked Sendable {
         startIndex: Int = 0,
         precedingSyllables: [Syllable] = [],
         prevWord: String? = nil,
+        nextWord: String? = nil,
         maxCount: Int = 100
     ) -> [CandidateEntry] {
         guard startIndex >= 0, startIndex < syllables.count else { return [] }
@@ -662,10 +746,20 @@ public final class ZhuyinEngine: @unchecked Sendable {
 
         // 3. Single-syllable homophones for target syllable
 
-        // 2a. Context-matched homophones
+        // 2a. Context-matched homophones (left context, then right context)
         if let prev = prevWord, !prev.isEmpty {
             let ctxWords = userLexicon.contextualHomophones(for: targetSyllable.raw, prevWord: prev)
             for word in ctxWords {
+                if !seenTexts.contains(word) {
+                    seenTexts.insert(word)
+                    entries.append(CandidateEntry(text: word, spanLength: 1))
+                    if entries.count >= maxCount { return entries }
+                }
+            }
+        }
+        if let next = nextWord, !next.isEmpty {
+            let rightWords = userLexicon.rightContextualHomophones(for: targetSyllable.raw, nextWord: next)
+            for word in rightWords {
                 if !seenTexts.contains(word) {
                     seenTexts.insert(word)
                     entries.append(CandidateEntry(text: word, spanLength: 1))
@@ -738,7 +832,7 @@ public final class ZhuyinEngine: @unchecked Sendable {
             for spatialCand in spatialCandidates {
                 let matches = trie.commonPrefixSearch(in: [spatialCand.syllable], from: 0)
                 let sorted = matches.filter {
-                    $0.entry.unigramCost <= 9.0
+                    $0.entry.unigramCost <= 11.5
                 }.sorted {
                     let c1 = $0.entry.unigramCost
                     let c2 = $1.entry.unigramCost

@@ -108,9 +108,17 @@ public final class TermExtractor: @unchecked Sendable {
             minEntropy: minBoundaryEntropy
         )
 
-        // Build temporary cost map for newly discovered OOV terms so Phase 2 segmentation recognizes them as whole words
+        // Build temporary cost map for newly discovered OOV terms so Phase 2 segmentation recognizes them as whole words.
+        // Skip lower-count superstrings (e.g. "天陳小明" count=3 wrapping "陳小明" count=5) so accidental edge glue
+        // does not slice legitimate dictionary words (like "今天", "昨天", "明天") during segmentation.
         var customWordCosts: [String: Double] = [:]
         for term in discovered {
+            let wrapsMoreFrequentTerm = discovered.contains { other in
+                other.word.count < term.word.count &&
+                other.count > term.count &&
+                term.word.contains(other.word)
+            }
+            if wrapsMoreFrequentTerm { continue }
             let estimatedCost = max(1.2, 2.8 - 0.45 * log(Double(term.count) + 1.0))
             customWordCosts[term.word] = estimatedCost
         }
@@ -216,8 +224,7 @@ public final class TermExtractor: @unchecked Sendable {
 
                 // Transition cost from previous segmented word
                 let transCost: Double
-                let bKey = BigramKey(prev: prevWord, next: subWord)
-                if let directBigram = lexicon.bigramCosts[bKey] {
+                if let directBigram = lexicon.bigramCost(from: prevWord, to: subWord) {
                     transCost = directBigram
                 } else {
                     // Slight structural preference for multi-character words over fragmented single characters

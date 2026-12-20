@@ -913,6 +913,39 @@ public final class ZhuyinInputController: IMKInputController {
         }
     }
 
+    private func followingCharacterText(after index: Int) -> String? {
+        let nextIdx = index + 1
+        guard nextIdx >= 0 && nextIdx < composer.items.count else { return nil }
+        if let ov = userOverrides[nextIdx] {
+            return ov
+        }
+        let items = composer.items
+        if cachedDecodedItems == items && nextIdx < cachedDecodedChars.count {
+            return cachedDecodedChars[nextIdx]
+        }
+        switch items[nextIdx] {
+        case .punctuation(let p):
+            return p
+        case .syllable:
+            var runEnd = nextIdx + 1
+            while runEnd < items.count, case .syllable = items[runEnd], userOverrides[runEnd] == nil {
+                runEnd += 1
+            }
+            var runSyls: [Syllable] = []
+            for k in nextIdx..<runEnd {
+                if case .syllable(let s) = items[k] {
+                    runSyls.append(s)
+                }
+            }
+            let decoded = engine.decode(syllables: runSyls, runId: nextIdx, topK: 1, updateHistory: false)
+            let chars = decoded.candidates.first?.slotTexts ?? Array(decoded.bestText).map(String.init)
+            if let first = chars.first, !first.isEmpty {
+                return first
+            }
+            return nil
+        }
+    }
+
     /// Opens the Candidate Window for the character or punctuation immediately preceding the caret.
     private func showCandidateWindowForCursor(client sender: Any!, customCandidates: [String]? = nil) {
         let items = composer.items
@@ -958,14 +991,16 @@ public final class ZhuyinInputController: IMKInputController {
                     p -= 1
                 }
 
-                // Preceding context word
+                // Preceding and following context words
                 let prevWord = precedingCharacterText(before: targetIdx)
+                let nextWord = followingCharacterText(after: targetIdx)
 
                 let entries = engine.candidatesWithSpan(
                     for: subSyllables,
                     startIndex: 0,
                     precedingSyllables: precedingSyllables,
                     prevWord: prevWord,
+                    nextWord: nextWord,
                     maxCount: 100
                 )
                 currentCandidates = entries.map { $0.text }
@@ -1559,8 +1594,8 @@ public final class ZhuyinInputController: IMKInputController {
     public override func menu() -> NSMenu! {
         let menu = NSMenu()
 
-        // 1. Version title (simplified to "好注音 V1.0.3")
-        let titleItem = NSMenuItem(title: "好注音 V1.0.3", action: nil, keyEquivalent: "")
+        // 1. Version title (simplified to "好注音 V1.0.4")
+        let titleItem = NSMenuItem(title: "好注音 V1.0.4", action: nil, keyEquivalent: "")
         titleItem.isEnabled = false
         menu.addItem(titleItem)
 

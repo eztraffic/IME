@@ -101,6 +101,16 @@ public struct UserLexiconData: Codable, Sendable {
     public var recentHomophones: [String: [String]] = [:]
     /// Bigram transition counts: ["prevWord|nextWord": count]
     public var bigramCounts: [String: Int] = [:]
+    /// Last-used timestamp for bigram transitions (used for time decay).
+    public var bigramLastUsed: [String: Date] = [:]
+    /// Last-used timestamp per syllable for global homophones (used for time decay).
+    public var globalHomophoneLastUsed: [String: Date] = [:]
+    /// Right-context homophone selection counts: ["syllableRaw#nextWord": [word: count]]
+    public var rightContextualHomophones: [String: [String: Int]] = [:]
+    /// Trigram transition counts: ["prev2|prev1|next": count]
+    public var trigramCounts: [String: Int] = [:]
+    /// Mild negative-feedback counts when user actively overrides a predicted word: ["prevWord|rejectedWord": count]
+    public var overridePenalties: [String: Int] = [:]
     /// History of article ingestion batches for one-click rollback.
     public var batchHistory: [IngestionBatch] = []
     /// Last modification timestamp.
@@ -117,6 +127,11 @@ public struct UserLexiconData: Codable, Sendable {
         case globalHomophones
         case recentHomophones
         case bigramCounts
+        case bigramLastUsed
+        case globalHomophoneLastUsed
+        case rightContextualHomophones
+        case trigramCounts
+        case overridePenalties
         case batchHistory
         case lastModified
     }
@@ -131,6 +146,11 @@ public struct UserLexiconData: Codable, Sendable {
         self.globalHomophones = try container.decode([String: [String: Int]].self, forKey: .globalHomophones)
         self.recentHomophones = try container.decode([String: [String]].self, forKey: .recentHomophones)
         self.bigramCounts = try container.decode([String: Int].self, forKey: .bigramCounts)
+        self.bigramLastUsed = try container.decodeIfPresent([String: Date].self, forKey: .bigramLastUsed) ?? [:]
+        self.globalHomophoneLastUsed = try container.decodeIfPresent([String: Date].self, forKey: .globalHomophoneLastUsed) ?? [:]
+        self.rightContextualHomophones = try container.decodeIfPresent([String: [String: Int]].self, forKey: .rightContextualHomophones) ?? [:]
+        self.trigramCounts = try container.decodeIfPresent([String: Int].self, forKey: .trigramCounts) ?? [:]
+        self.overridePenalties = try container.decodeIfPresent([String: Int].self, forKey: .overridePenalties) ?? [:]
         self.batchHistory = try container.decodeIfPresent([IngestionBatch].self, forKey: .batchHistory) ?? []
         self.lastModified = try container.decodeIfPresent(Date.self, forKey: .lastModified) ?? Date()
     }
@@ -204,10 +224,18 @@ public final class UserLexicon: @unchecked Sendable {
         scheduleSave()
     }
 
+    /// Computes exponential time-decay factor in `[0.1, 1.0]` with the given half-life in days.
+    public static func decayFactor(lastUsed: Date?, now: Date = Date(), halfLifeDays: Double = 60.0) -> Double {
+        guard let lastUsed = lastUsed else { return 1.0 }
+        let elapsedDays = max(0.0, now.timeIntervalSince(lastUsed) / 86_400.0)
+        guard elapsedDays > 0, halfLifeDays > 0 else { return 1.0 }
+        return max(0.1, pow(0.5, elapsedDays / halfLifeDays))
+    }
+
     // MARK: - Learning Operations
 
-    /// Records a homophone selection by the user, optionally with prior context word.
-    public func recordHomophoneSelection(syllableRaw: String, word: String, prevWord: String? = nil) {
+    /// Records a homophone selection by the user, optionally with prior and/or following context words.
+    public func recordHomophoneSelection(syllableRaw: String, word: String, prevWord: String? = nil, nextWord: String? = nil) {
         lock.lock()
         defer {
             lock.unlock()
@@ -215,6 +243,7 @@ public final class UserLexicon: @unchecked Sendable {
         }
 
         guard !data.isLearningPaused else { return }
+        let now = Date()
 
         // 1. Contextual record if previous word exists
         if let prev = prevWord, !prev.isEmpty {
@@ -224,10 +253,19 @@ public final class UserLexicon: @unchecked Sendable {
             data.contextualHomophones[ctxKey] = ctxMap
         }
 
-        // 2. Global count
+        // 1b. Right-context record if following word exists
+        if let next = nextWord, !next.isEmpty {
+            let rightKey = "\(syllableRaw)#\(next)"
+            var rightMap = data.rightContextualHomophones[rightKey] ?? [:]
+            rightMap[word, default: 0] += 1
+            data.rightContextualHomophones[rightKey] = rightMap
+        }
+
+        // 2. Global count & timestamp
         var global = data.globalHomophones[syllableRaw] ?? [:]
         global[word, default: 0] += 1
         data.globalHomophones[syllableRaw] = global
+        data.globalHomophoneLastUsed[syllableRaw] = now
 
         // 3. Update MRU list (limit to 10)
         var recent = data.recentHomophones[syllableRaw] ?? []
@@ -237,6 +275,68 @@ public final class UserLexicon: @unchecked Sendable {
             recent = Array(recent.prefix(10))
         }
         data.recentHomophones[syllableRaw] = recent
+        data.lastModified = now
+    }
+
+    /// Returns the right-context-matched homophones for a syllable given following word.
+    public func rightContextualHomophones(for syllableRaw: String, nextWord: String?) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let next = nextWord, !next.isEmpty else { return [] }
+        let key = "\(syllableRaw)#\(next)"
+        guard let map = data.rightContextualHomophones[key] else { return [] }
+        return map.sorted { $0.value > $1.value }.map { $0.key }
+    }
+
+    /// Returns the observed count for a right-context homophone selection.
+    public func rightContextualCount(syllableRaw: String, word: String, nextWord: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = "\(syllableRaw)#\(nextWord)"
+        return data.rightContextualHomophones[key]?[word] ?? 0
+    }
+
+    /// Records a trigram transition (`prev2 | prev1 | next`).
+    public func recordTrigram(prev2: String, prev1: String, next: String) {
+        guard !prev2.isEmpty, !prev1.isEmpty, !next.isEmpty else { return }
+        guard next != Lexicon.sentenceEnd else { return }
+
+        lock.lock()
+        defer {
+            lock.unlock()
+            scheduleSave()
+        }
+
+        guard !data.isLearningPaused else { return }
+        let key = "\(prev2)|\(prev1)|\(next)"
+        data.trigramCounts[key, default: 0] += 1
+        data.lastModified = Date()
+    }
+
+    /// Records mild negative feedback when the user actively overrides a predicted `rejected` word after `prev`.
+    public func recordOverridePenalty(prev: String, rejected: String) {
+        guard !prev.isEmpty, !rejected.isEmpty else { return }
+        guard prev != Lexicon.sentenceStart, rejected != Lexicon.sentenceEnd else { return }
+
+        lock.lock()
+        defer {
+            lock.unlock()
+            scheduleSave()
+        }
+
+        guard !data.isLearningPaused else { return }
+        let key = "\(prev)|\(rejected)"
+        data.overridePenalties[key, default: 0] += 1
+        // Softly decay any stale positive count on the rejected transition
+        if let existing = data.bigramCounts[key] {
+            if existing <= 1 {
+                data.bigramCounts.removeValue(forKey: key)
+                data.bigramLastUsed.removeValue(forKey: key)
+            } else {
+                data.bigramCounts[key] = existing - 1
+            }
+        }
         data.lastModified = Date()
     }
 
@@ -359,9 +459,19 @@ public final class UserLexicon: @unchecked Sendable {
 
         guard !data.isLearningPaused else { return }
 
+        let now = Date()
         let key = "\(prev)|\(next)"
         data.bigramCounts[key, default: 0] += 1
-        data.lastModified = Date()
+        data.bigramLastUsed[key] = now
+        // Choosing this pair cancels out any prior negative-feedback penalty on it
+        if let pen = data.overridePenalties[key] {
+            if pen <= 1 {
+                data.overridePenalties.removeValue(forKey: key)
+            } else {
+                data.overridePenalties[key] = pen - 1
+            }
+        }
+        data.lastModified = now
     }
 
     /// Returns true if the given word is present in user-learned words or pending words.
@@ -391,7 +501,34 @@ public final class UserLexicon: @unchecked Sendable {
         }
         for key in bigramKeysToRemove {
             data.bigramCounts.removeValue(forKey: key)
+            data.bigramLastUsed.removeValue(forKey: key)
+            data.overridePenalties.removeValue(forKey: key)
             modified = true
+        }
+
+        // 1b. Remove trigram transitions involving `word`
+        let trigramKeysToRemove = data.trigramCounts.keys.filter { key in
+            let parts = key.split(separator: "|", maxSplits: 2).map(String.init)
+            return parts.contains(word)
+        }
+        for key in trigramKeysToRemove {
+            data.trigramCounts.removeValue(forKey: key)
+            modified = true
+        }
+
+        // 1c. Remove right-context homophones involving `word`
+        for (rKey, var wordMap) in data.rightContextualHomophones {
+            if rKey.hasSuffix("#\(word)") {
+                data.rightContextualHomophones.removeValue(forKey: rKey)
+                modified = true
+            } else if wordMap.removeValue(forKey: word) != nil {
+                if wordMap.isEmpty {
+                    data.rightContextualHomophones.removeValue(forKey: rKey)
+                } else {
+                    data.rightContextualHomophones[rKey] = wordMap
+                }
+                modified = true
+            }
         }
 
         // 2. Remove contextual homophones involving `word`
@@ -594,9 +731,34 @@ public final class UserLexicon: @unchecked Sendable {
                 data.recentHomophones[key] = current
             }
 
-        // 6. Merge bigramCounts
+        // 6. Merge bigramCounts and timestamps
             for (key, count) in imported.bigramCounts {
                 data.bigramCounts[key, default: 0] += count
+            }
+            for (key, dt) in imported.bigramLastUsed {
+                if let existing = data.bigramLastUsed[key] {
+                    data.bigramLastUsed[key] = max(existing, dt)
+                } else {
+                    data.bigramLastUsed[key] = dt
+                }
+            }
+            for (key, dt) in imported.globalHomophoneLastUsed {
+                if let existing = data.globalHomophoneLastUsed[key] {
+                    data.globalHomophoneLastUsed[key] = max(existing, dt)
+                } else {
+                    data.globalHomophoneLastUsed[key] = dt
+                }
+            }
+            for (key, dict) in imported.rightContextualHomophones {
+                var current = data.rightContextualHomophones[key] ?? [:]
+                for (w, cnt) in dict { current[w, default: 0] += cnt }
+                data.rightContextualHomophones[key] = current
+            }
+            for (key, count) in imported.trigramCounts {
+                data.trigramCounts[key, default: 0] += count
+            }
+            for (key, count) in imported.overridePenalties {
+                data.overridePenalties[key, default: 0] += count
             }
 
             // 7. Merge batchHistory

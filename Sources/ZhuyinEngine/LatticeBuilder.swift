@@ -6,20 +6,32 @@ public struct LatticeNode: Hashable, Sendable, CustomStringConvertible {
     public let start: Int
     public let end: Int
     public let word: String
+    /// Raw reading-specific unigram cost (without spatial typo penalty).
     public let unigramCost: Double
+    /// Explicit penalty accrued from keyboard spatial error tolerance (0.0 for exact matches).
+    public let spatialPenalty: Double
     public let syllables: [Syllable]
 
-    public init(id: Int, start: Int, end: Int, word: String, unigramCost: Double, syllables: [Syllable] = []) {
+    public init(
+        id: Int,
+        start: Int,
+        end: Int,
+        word: String,
+        unigramCost: Double,
+        spatialPenalty: Double = 0.0,
+        syllables: [Syllable] = []
+    ) {
         self.id = id
         self.start = start
         self.end = end
         self.word = word
         self.unigramCost = unigramCost
+        self.spatialPenalty = spatialPenalty
         self.syllables = syllables
     }
 
     public var description: String {
-        return "Node(\(id): \"\(word)\" [\(start)..\(end)], cost=\(String(format: "%.2f", unigramCost)))"
+        return "Node(\(id): \"\(word)\" [\(start)..\(end)], cost=\(String(format: "%.2f", unigramCost)), sp=\(String(format: "%.2f", spatialPenalty)))"
     }
 }
 
@@ -98,7 +110,7 @@ public final class LatticeBuilder: Sendable {
         // Find candidate words starting at each position
         var prevPositionIsEnglish = initialPrecededByEnglish
         for i in 0..<n {
-            var bestNodesForWord = [String: (end: Int, cost: Double, syllables: [Syllable])]()
+            var bestNodesForWord = [String: (end: Int, cost: Double, spatialPenalty: Double, syllables: [Syllable])]()
 
             // 1. Fast-path: Common prefix search on primary syllables starting at i
             let primaryMatches = trie.commonPrefixSearch(in: syllables, from: i)
@@ -124,7 +136,7 @@ public final class LatticeBuilder: Sendable {
                     }
                 }
                 let cost = match.entry.unigramCost
-                bestNodesForWord[match.entry.word] = (i + match.length, cost, match.entry.syllables)
+                bestNodesForWord[match.entry.word] = (i + match.length, cost, 0.0, match.entry.syllables)
             }
 
             // 1b. Mixed Chinese-English recognition at position i
@@ -137,7 +149,7 @@ public final class LatticeBuilder: Sendable {
                     precededByEnglish: prevPositionIsEnglish
                 ) {
                     // Low unigram cost (0.4) ensures recognized English word wins over accidental single-char Zhuyin overwrite
-                    bestNodesForWord[englishWord] = (i + 1, 0.4, [targetSyl])
+                    bestNodesForWord[englishWord] = (i + 1, 0.4, 0.0, [targetSyl])
                     currentPositionIsEnglish = true
                 }
             }
@@ -154,17 +166,18 @@ public final class LatticeBuilder: Sendable {
                 for c0 in slots[i].dropFirst() {
                     guard let node0 = trie.root.children[c0.syllable] else { continue }
                     for entry in node0.entries {
-                        // Guard against rare phantom readings (e.g. 復 as ㄈㄡˋ with entry.unigramCost 14.5)
-                        guard entry.unigramCost <= 9.0 else { continue }
+                        // Guard against rare phantom readings (e.g. archaic variants) on the unshifted -ln(P) scale
+                        guard entry.unigramCost <= 11.5 else { continue }
                         let baseCost = entry.unigramCost
-                        let totalCost = baseCost + c0.penalty + extraSingleCharPenalty
-                        guard totalCost <= 13.0 else { continue }
+                        let penalty = c0.penalty + extraSingleCharPenalty
+                        let totalCost = baseCost + penalty
+                        guard totalCost <= 15.5 else { continue }
                         if let existing = bestNodesForWord[entry.word] {
-                            if totalCost < existing.cost {
-                                bestNodesForWord[entry.word] = (i + 1, totalCost, [c0.syllable])
+                            if totalCost < existing.cost + existing.spatialPenalty {
+                                bestNodesForWord[entry.word] = (i + 1, baseCost, penalty, [c0.syllable])
                             }
                         } else {
-                            bestNodesForWord[entry.word] = (i + 1, totalCost, [c0.syllable])
+                            bestNodesForWord[entry.word] = (i + 1, baseCost, penalty, [c0.syllable])
                         }
                     }
                 }
@@ -178,16 +191,17 @@ public final class LatticeBuilder: Sendable {
                         guard let node0 = trie.root.children[c0.syllable],
                               let node1 = node0.children[primary1.syllable] else { continue }
                         for entry in node1.entries {
-                            guard entry.unigramCost <= 9.5 else { continue }
+                            guard entry.unigramCost <= 12.0 else { continue }
                             let baseCost = entry.unigramCost
-                            let totalCost = baseCost + c0.penalty
-                            guard totalCost <= 13.0 else { continue }
+                            let penalty = c0.penalty
+                            let totalCost = baseCost + penalty
+                            guard totalCost <= 15.5 else { continue }
                             if let existing = bestNodesForWord[entry.word] {
-                                if totalCost < existing.cost {
-                                    bestNodesForWord[entry.word] = (i + 2, totalCost, [c0.syllable, primary1.syllable])
+                                if totalCost < existing.cost + existing.spatialPenalty {
+                                    bestNodesForWord[entry.word] = (i + 2, baseCost, penalty, [c0.syllable, primary1.syllable])
                                 }
                             } else {
-                                bestNodesForWord[entry.word] = (i + 2, totalCost, [c0.syllable, primary1.syllable])
+                                bestNodesForWord[entry.word] = (i + 2, baseCost, penalty, [c0.syllable, primary1.syllable])
                             }
                         }
                     }
@@ -200,16 +214,17 @@ public final class LatticeBuilder: Sendable {
                         for c1 in slots[i + 1].dropFirst() {
                             guard let node1 = node0.children[c1.syllable] else { continue }
                             for entry in node1.entries {
-                                guard entry.unigramCost <= 9.5 else { continue }
+                                guard entry.unigramCost <= 12.0 else { continue }
                                 let baseCost = entry.unigramCost
-                                let totalCost = baseCost + c1.penalty
-                                guard totalCost <= 13.0 else { continue }
+                                let penalty = c1.penalty
+                                let totalCost = baseCost + penalty
+                                guard totalCost <= 15.5 else { continue }
                                 if let existing = bestNodesForWord[entry.word] {
-                                    if totalCost < existing.cost {
-                                        bestNodesForWord[entry.word] = (i + 2, totalCost, [primary0.syllable, c1.syllable])
+                                    if totalCost < existing.cost + existing.spatialPenalty {
+                                        bestNodesForWord[entry.word] = (i + 2, baseCost, penalty, [primary0.syllable, c1.syllable])
                                     }
                                 } else {
-                                    bestNodesForWord[entry.word] = (i + 2, totalCost, [primary0.syllable, c1.syllable])
+                                    bestNodesForWord[entry.word] = (i + 2, baseCost, penalty, [primary0.syllable, c1.syllable])
                                 }
                             }
                         }
@@ -226,6 +241,7 @@ public final class LatticeBuilder: Sendable {
                         end: spanInfo.end,
                         word: word,
                         unigramCost: spanInfo.cost,
+                        spatialPenalty: spanInfo.spatialPenalty,
                         syllables: spanInfo.syllables
                     )
                     nextId += 1

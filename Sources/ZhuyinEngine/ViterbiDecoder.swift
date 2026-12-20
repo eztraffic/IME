@@ -34,18 +34,26 @@ private struct Hypothesis: Comparable {
 }
 
 /// Viterbi dynamic programming decoder with backoff smoothing and K-best path extraction.
-public final class ViterbiDecoder: Sendable {
+public final class ViterbiDecoder: @unchecked Sendable {
     public let lexicon: Lexicon
 
-    public init(lexicon: Lexicon) {
+    /// Structural bonus per additional syllable in an exact multi-syllable compound match.
+    /// Kept moderate to avoid double-counting with backoff penalties and corpus-scaled phrase frequencies.
+    public var compoundBonusPerExtraSyllable: Double
+
+    public init(lexicon: Lexicon, compoundBonusPerExtraSyllable: Double = 2.6) {
         self.lexicon = lexicon
+        self.compoundBonusPerExtraSyllable = compoundBonusPerExtraSyllable
     }
 
     /// Decodes the lattice and returns the top-K optimal paths.
     public func decode(lattice: Lattice, topK: Int = 3) -> [CandidatePath] {
         guard !lattice.syllables.isEmpty else { return [] }
         let n = lattice.syllables.count
-        let beamLimit = max(topK * 10, 30)
+        let beamLimit = max(topK * 8, 30)
+        let hasDynamicBigrams = !lexicon.bigramCosts.isEmpty
+        let hasStaticLM = (lexicon.staticLM != nil)
+        let hasAnyBigrams = hasDynamicBigrams || hasStaticLM
 
         // Contiguous pool of hypotheses
         var pool = [Hypothesis]()
@@ -81,28 +89,42 @@ public final class ViterbiDecoder: Sendable {
                 var candidateHyps = [Hypothesis]()
                 candidateHyps.reserveCapacity(validIncoming.count * beamLimit)
 
-                // Account for any typo edit-distance penalty attached to node v (e.g. from spatial tolerance)
-                let typoPenalty = max(0.0, v.unigramCost - (lexicon.unigramCosts[v.word] ?? v.unigramCost))
+                // Use explicit spatial penalty from LatticeBuilder instead of subtracting min word cost
+                // (which previously penalized polyphonic readings such as ㄧˊ and ㄧˋ on exact input).
+                let spatialPenalty = v.spatialPenalty
                 let spanLength = v.end - v.start
-                let isExactMatch = (v.end <= n) && (v.syllables == Array(lattice.syllables[v.start..<v.end]))
+                let isExactMatch: Bool
+                if spanLength >= 2 && v.end <= n && v.syllables.count == spanLength {
+                    var matched = true
+                    for k in 0..<spanLength {
+                        if v.syllables[k] != lattice.syllables[v.start + k] {
+                            matched = false
+                            break
+                        }
+                    }
+                    isExactMatch = matched
+                } else {
+                    isExactMatch = false
+                }
                 // Prioritize built-in multi-syllable words over stitched single-character combinations
-                let compoundBonus = (spanLength >= 2 && isExactMatch) ? Double(spanLength - 1) * 2.8 : 0.0
+                let compoundBonus = isExactMatch ? Double(spanLength - 1) * compoundBonusPerExtraSyllable : 0.0
+                let vInBaseLexicon = (v.word == Lexicon.sentenceEnd) || (lexicon.unigramCosts[v.word] != nil)
+                let vSpecificCost: Double? = (v.word == Lexicon.sentenceEnd) ? nil : v.unigramCost
 
                 for (u, uIndices) in validIncoming {
                     let transCost: Double
-                    if v.word != Lexicon.sentenceEnd &&
-                       lexicon.unigramCosts[v.word] == nil &&
-                       lexicon.bigramCosts[BigramKey(prev: u.word, next: v.word)] == nil {
+                    if !vInBaseLexicon && !(hasAnyBigrams && lexicon.hasBigram(from: u.word, to: v.word)) {
                         // Node with explicit unigramCost not in base lexicon (e.g. recognized English word or OOV node)
-                        transCost = v.unigramCost + lexicon.backoffPenalty
+                        let bo = (u.word == Lexicon.sentenceStart) ? 0.0 : lexicon.backoffWeight(for: u.word)
+                        transCost = v.unigramCost + bo
                     } else {
-                        transCost = lexicon.transitionCost(from: u.word, to: v.word)
+                        transCost = lexicon.transitionCost(from: u.word, to: v.word, targetUnigramCost: vSpecificCost)
                     }
 
+                    let edgeDelta = transCost + spatialPenalty - compoundBonus
                     for hypIdx in uIndices {
                         let prevCost = pool[hypIdx].cost
-                        let newCost = prevCost + transCost + typoPenalty - compoundBonus
-                        candidateHyps.append(Hypothesis(cost: newCost, nodeId: v.id, prevIndex: hypIdx))
+                        candidateHyps.append(Hypothesis(cost: prevCost + edgeDelta, nodeId: v.id, prevIndex: hypIdx))
                     }
                 }
 

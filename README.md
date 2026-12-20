@@ -13,18 +13,19 @@
 
 1. **高效能注音解碼引擎 (ZhuyinEngine)**
    - 採用 **大千鍵盤佈局狀態機** 與 **Trie 樹前綴檢索**。
-   - **Viterbi 最優路徑演算法**，整句解碼延遲小於 **2ms**。
-   - 內建 6.5 萬條緊湊二進位詞庫（`lexicon.bin`），冷啟動載入小於 **200ms**。
+   - **Viterbi 最優路徑演算法 + Top-K 二階段重排 (`TopKReranker`)**：結合真實語料訓練之 **Kneser-Ney Bigram / Trigram 語言模型** 與搭配詞庫，顯著提升量詞、多音字與長句選字準確度（如「道德經是一部經典名作」）。
+   - **ZYLX v2 緊湊二進位詞庫 (`lexicon.bin`, 8.03 MB)**：內建 **12.5 萬+** 條詞彙與字音（完整保留所有 `occ > 0` 詞條與「一／不」變調本調別名）、**27.8 萬** 條 Bigram、**14.9 萬** 條 Trigram 與 per-word Backoff 權重；整數 ID 化＋CSR 壓縮格式，冷啟動載入約 **260ms**、20 音節整句解碼平均約 **2.0ms**。
 
 2. **自適應自我學習系統 (Adaptive Learning)**
-   - **同音字即時置頂**：選字時手動挑選同音字，下次鍵入立即優先推薦。
-   - **自組詞自動記憶**：連續鍵入多字組合並送出時，自動學習成為新詞條。
-   - **二元搭配學習 (Bigram Transitions)**：根據日常輸入習慣動態調整相鄰詞轉移成本，愈打愈聰明。
+   - **同音字即時置頂**：選字時手動挑選同音字，單字查詢立即優先推薦，且全句解碼採有界相對折扣避免單次誤觸綁架高頻詞。
+   - **自組詞自動記憶**：連續鍵入多字組合並送出時，經兩次確認門檻自動晉升為新詞條。
+   - **前後文搭配學習 (Bigram / Trigram / 右文脈)**：動態記錄左／右文脈選字偏好、相鄰詞轉移成本與覆寫負回饋（修正錯字時溫和衰減舊搭配），並搭配時間衰減避免過期偏好污染長句。
    - **零延遲與持久化**：學習資料於背景防抖寫入 `~/Library/Application Support/HaoZhuyin/user_lexicon.json`，絕不阻塞打字。
 
-3. **中英混打與中英數混打 (Mixed Chinese-English-Numeric Typing)**
-   - **無縫中英混打**：無需按 CapsLock 或頻繁切換輸入法，打注音時可直接鍵入英文單字（如 `I am a student`、`iPhone`、`Google`），自動智慧判斷並提供中英候選。
+3. **中英混打、中英數混打與標點快捷鍵**
+   - **無縫中英混打**：無需按 CapsLock 或頻繁切換輸入法，打注音時可直接鍵入英文單字（如 `I am a student`、`iPhone`、`Google`），5 個字母以上含覆寫之長單字（如未收錄於字典的 `cloudflare`）按空白鍵自動確認為英文，且 Down Arrow 候選區一律保留原始英文按鍵。
    - **中英數無縫混打**：打字過程中自由鍵入數值、金額、時間與完整日期（如 `2026年5月18日`、`$100`、`10:30`），告別注音碼與數字鍵衝突。
+   - **常用標點快捷鍵**：支援 `Control + ;`（及 `Option + ;`）輸入全形分號 `；`、`Shift + -` 輸入全形底線 `＿`。
    - **嚴格二選一互斥保護**：選單列提供「中英混打」與「中英數混打」選項，兩者嚴格互斥且預設關閉，確保純注音用戶原汁原味的打字體驗。
 
 4. **智慧語境聯想詞 (Context-Aware Associative Phrase Prediction)**
@@ -114,7 +115,7 @@ make
 # 2. 開發階段直接安裝至目前使用者目錄 (~/Library/Input Methods)
 make install
 
-# 3. 執行完整單元測試與效能驗收測試 (80+ Tests)
+# 3. 執行完整單元測試與效能驗收測試 (130+ Tests)
 make test
 
 # 4. 診斷目前輸入法安裝狀態與系統註冊
@@ -132,13 +133,15 @@ make uninstall
 ## 📚 詞庫管線 (Data Pipeline)
 
 詞庫管線位於 `Tools/DataPipeline/build_lexicon.py`：
-- 自動自開源專案下載台灣中文詞庫與字音資料（包含 McBopomofo BPMFMappings、phrase.occ、BPMFBase 等）。
-- 執行詞頻歸一化、排除古代罕見音、建立「在/再」與「的/得」文法轉移矩陣。
-- 壓縮生成高效二進位檔 `Sources/ZhuyinEngine/Resources/lexicon.bin`。
+- 自動自開源專案下載台灣中文詞庫與字音資料（McBopomofo `BPMFMappings`、`phrase.occ`、`BPMFBase`、`exclusion`、`heterophony1~3`），完整保留所有 `occ > 0` 詞條並補齊「一／不」變調詞條之本調別名。
+- 下載繁體中文公開語料庫（**DRCD** 與 **UD_Chinese-GSD** 訓練／驗證切分，亦支援透過 `--corpus` 額外納入自訂語料），以未偏移 `-ln P` 統計訓練 **Interpolated Kneser-Ney Bigram / Trigram** 語言模型與 Dirichlet 小樣本平滑先驗。
+- 編譯為緊湊整數 ID 化＋CSR 索引之 **ZYLX v2** 二進位檔 `Sources/ZhuyinEngine/Resources/lexicon.bin`。
 
 如需更新詞庫：
 ```bash
 python3 Tools/DataPipeline/build_lexicon.py
+# 若要額外加入自訂繁體中文語料 (.txt / .md)：
+python3 Tools/DataPipeline/build_lexicon.py --corpus /path/to/corpus
 ```
 
 ---
@@ -160,12 +163,13 @@ IME/
 │   │   └── ZhuyinInputController.swift # IMK 輸入控制器與選單列掛載
 │   ├── ZhuyinCLI/                  # 開發與除錯 CLI 工具（支援 --ingest）
 │   └── ZhuyinEngine/               # 核心注音編解碼引擎、學習系統與二進位詞庫
-│       ├── Lexicon/                # 詞庫管理、二進位讀取器、UserLexicon 與英文單字識別
+│       ├── TopKReranker.swift      # Top-K 二階段重排器（Trigram LM＋搭配詞＋右文脈偏好）
+│       ├── Lexicon/                # 詞庫管理、ZYLX v1/v2 讀取器、UserLexicon 與英文單字識別
 │       ├── Prediction/             # 智慧語境聯想引擎 (AssociativePredictor) 與常用詞搭配庫 (CollocationTable)
 │       ├── TextIngestion/          # 文章前處理、機敏過濾、PMI 新詞探勘、G2P 標註與三元組學習
-│       └── Resources/              # 緊湊二進位詞庫 (lexicon.bin)
+│       └── Resources/              # 緊湊二進位詞庫 (lexicon.bin, ZYLX v2)
 ├── Tests/
-│   └── ZhuyinEngineTests/          # 完整單元測試與效能驗收測試套件 (120+ Tests)
+│   └── ZhuyinEngineTests/          # 完整單元測試、準確度回歸測試與效能驗收套件 (130+ Tests)
 └── Tools/
     ├── DataPipeline/
     │   └── build_lexicon.py        # 詞庫下載與二進位編譯工具
@@ -177,7 +181,21 @@ IME/
 
 ---
 
+## 📝 版本更新紀錄
+
+### V1.0.4 (2026-12-20)
+- **ZYLX v2 詞庫與統計語言模型升級**：完整納入 McBopomofo 所有 `occ > 0` 詞條（約 **12.5 萬**條，找回「道德經」等被截斷詞彙）與 **710 筆**「一／不」變調本調別名（如「進一步」）；改採未偏移 `-ln P` 並由 **DRCD + UD_Chinese-GSD** 語料訓練 **Interpolated Kneser-Ney Bigram (27.8 萬)** 與 **Trigram (14.9 萬)** 模型。
+- **Top-K 二階段重排 (`TopKReranker`)**：在 Viterbi 產出 Top-K 候選後結合 Trigram LM、搭配詞與右文脈偏好重新排序，於 `UD_Chinese-GSD` 保留測試集上句準確率由 `70.09%` 提升至 `77.3%+`，且 44 句混淆詞回歸測試達成 **100% (44/44)**。
+- **修正計分與學習失衡**：修正 `ViterbiDecoder` 多音字誤加 `typoPenalty` 問題（`LatticeNode.spatialPenalty` 明確分離）；移除 `boostBigram` 固定 `4.0` 懸崖改採有界相對折扣、時間衰減與覆寫負回饋；新增右文脈學習與 `candidatesWithSpan(..., nextWord:)` 支援。
+- **優化載入與斷詞品質**：以整數 ID 化與 CSR 陣列加速 `lexicon.bin` 冷啟動（12.5 萬詞條載入約 **260ms**）；改善 `TermExtractor` 新詞探勘邊界保護並隔離 `MixedNumericTypingTests` 測試資料。
+
+### V1.0.3 (2026-12-20)
+- 中英混打時，含覆寫之 5+ 字母英文序列（如未收錄於字典的 `cloudflare`）按空白鍵直接確認為英文，且候選區一律保留原始英文按鍵。
+- 新增 `Control + ;` 輸入全形分號 `；` 快捷鍵；調整 `Shift + -` 預設輸出全形底線 `＿`。
+
+---
+
 ## 📄 開源授權與致謝
 
 - 本專案採用 [MIT License](LICENSE) 授權。
-- 詞庫資料集衍生自 [openvanilla/McBopomofo (小麥注音)](https://github.com/openvanilla/McBopomofo) 開源資料集，感謝開源社群的付出與貢獻。
+- 詞庫資料集衍生自 [openvanilla/McBopomofo (小麥注音)](https://github.com/openvanilla/McBopomofo)（MIT），統計語言模型訓練語料使用 [DRCD](https://github.com/DRCKnowledgeTeam/DRCD)（CC BY-SA 3.0）與 [UD_Chinese-GSD](https://github.com/UniversalDependencies/UD_Chinese-GSD)（CC BY-SA 4.0），感謝開源社群的付出與貢獻。

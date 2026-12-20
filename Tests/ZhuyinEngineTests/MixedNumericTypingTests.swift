@@ -2,9 +2,24 @@ import XCTest
 @testable import ZhuyinEngine
 
 final class MixedNumericTypingTests: XCTestCase {
+    private var tempDirectoryURL: URL!
+    private var tempLexiconURL: URL!
+
+    override func setUp() {
+        super.setUp()
+        tempDirectoryURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try? FileManager.default.createDirectory(at: tempDirectoryURL, withIntermediateDirectories: true)
+        tempLexiconURL = tempDirectoryURL.appendingPathComponent("user_lexicon_numeric_test.json")
+    }
+
+    override func tearDown() {
+        try? FileManager.default.removeItem(at: tempDirectoryURL)
+        super.tearDown()
+    }
+
     private func createSetup() -> (BopomofoComposer, ZhuyinEngine) {
         let composer = BopomofoComposer()
-        let engine = ZhuyinEngine.production()
+        let engine = ZhuyinEngine.production(userLexiconURL: tempLexiconURL)
         composer.isMixedModeEnabled = true
         engine.isMixedModeEnabled = true
         composer.isNumericModeEnabled = true
@@ -252,7 +267,7 @@ final class MixedNumericTypingTests: XCTestCase {
     /// When numeric mode is disabled, pure Zhuyin behavior is preserved
     func testNumericModeDisabledPreservesPureZhuyinBehavior() {
         let composer = BopomofoComposer()
-        let engine = ZhuyinEngine.production()
+        let engine = ZhuyinEngine.production(userLexiconURL: tempLexiconURL)
         composer.isMixedModeEnabled = false
         engine.isMixedModeEnabled = false
         composer.isNumericModeEnabled = false
