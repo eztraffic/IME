@@ -37,8 +37,18 @@ final class BatchRollbackTests: XCTestCase {
         XCTAssertEqual(engine.userLexicon.data.batchHistory.first?.id, batch.id)
         XCTAssertNotNil(engine.userLexicon.data.userWords["陳小明"])
 
-        // Verify recentHomophones MRU was NOT polluted by bulk article import
+        // Verify recentHomophones MRU and globalHomophones were NOT polluted by bulk article import
         XCTAssertTrue(engine.userLexicon.data.recentHomophones.isEmpty, "Bulk article import must not pollute single-character recentHomophones MRU")
+        XCTAssertTrue(engine.userLexicon.data.globalHomophones.isEmpty, "Bulk article import must not pollute globalHomophones")
+
+        // Verify ingestion recorded decay timestamps for bigrams and trigrams
+        XCTAssertFalse(batch.bigramDeltas.isEmpty)
+        for key in batch.bigramDeltas.keys {
+            XCTAssertNotNil(engine.userLexicon.data.bigramLastUsed[key], "Ingested bigram \(key) must carry a lastUsed timestamp")
+        }
+        for key in batch.trigramDeltas.keys {
+            XCTAssertNotNil(engine.userLexicon.data.trigramLastUsed[key], "Ingested trigram \(key) must carry a lastUsed timestamp")
+        }
 
         // Verify decoding "ㄔㄣˊ ㄒㄧㄠˇ ㄇㄧㄥˊ" now directly outputs "陳小明"
         let afterDecoded = engine.decode(syllables: syllables, topK: 1).bestText
@@ -49,6 +59,10 @@ final class BatchRollbackTests: XCTestCase {
         XCTAssertTrue(rolledBack)
         XCTAssertTrue(engine.userLexicon.data.batchHistory.isEmpty)
         XCTAssertNil(engine.userLexicon.data.userWords["陳小明"])
+        XCTAssertTrue(engine.userLexicon.data.bigramLastUsed.isEmpty, "Rollback must clear removed bigram timestamps")
+        XCTAssertTrue(engine.userLexicon.data.trigramCounts.isEmpty, "Rollback must clear removed trigram counts")
+        XCTAssertTrue(engine.userLexicon.data.trigramLastUsed.isEmpty, "Rollback must clear removed trigram timestamps")
+        XCTAssertTrue(engine.userLexicon.data.associativePrefixCounts.isEmpty, "Rollback must clear removed associative prefix counts")
 
         // Verify engine hot-reloaded back to baseline decoding
         let restoredDecoded = engine.decode(syllables: syllables, topK: 1).bestText

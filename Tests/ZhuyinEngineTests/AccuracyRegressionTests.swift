@@ -247,4 +247,81 @@ final class AccuracyRegressionTests: XCTestCase {
         XCTAssertNotNil(lm.bigramCost(from: "一部", to: "經典"))
         XCTAssertNotNil(lm.backoffWeight(for: "是"))
     }
+
+    // MARK: - Regression: 新市政團隊上任 (Legacy userCost Scale Inversion & Ingestion Pollution)
+
+    func testXinShiZhengTuanDuiShangRenAfterArticleIngestion() {
+        let engine = makeCleanProductionEngine()
+        let zhuyin = "ㄒㄧㄣ ㄕˋ ㄓㄥˋ ㄊㄨㄢˊ ㄉㄨㄟˋ ㄕㄤˋ ㄖㄣˋ"
+        XCTAssertEqual(engine.decode(zhuyin: zhuyin, topK: 1).bestText, "新市政團隊上任")
+
+        let article = """
+        籌組新市政團隊，新市政團隊積極規劃市政工作。
+        市府團隊與所有同仁共同推動市政，期盼團隊上任後市政持續向前。
+        市政團隊上任後，面對各種挑戰，大家對市政與對社會都有信心，並組團交流。
+        """
+        let batch = engine.ingestArticle(text: article, sourceName: "市政新聞.txt", mode: .autoImport)
+
+        // Bulk article ingestion must not pollute globalHomophones
+        XCTAssertTrue(engine.userLexicon.data.globalHomophones.isEmpty)
+        XCTAssertTrue(batch.globalHomophoneDeltas.isEmpty)
+
+        // Existing base vocabulary words must stay close to base cost (bounded discount <= 1.2)
+        if let baseShiZheng = engine.lexicon.baseUnigramCost(for: "市政"),
+           let effShiZheng = engine.lexicon.unigramCosts["市政"] {
+            XCTAssertLessThanOrEqual(baseShiZheng - effShiZheng, ModelBlender.maxKnownWordDiscount + 0.001)
+        }
+        if let baseTuanDui = engine.lexicon.baseUnigramCost(for: "團隊"),
+           let effTuanDui = engine.lexicon.unigramCosts["團隊"] {
+            XCTAssertLessThanOrEqual(baseTuanDui - effTuanDui, ModelBlender.maxKnownWordDiscount + 0.001)
+        }
+
+        let res = engine.decode(zhuyin: zhuyin, topK: 3)
+        XCTAssertEqual(res.bestText, "新市政團隊上任", "Article ingestion must not invert scores into 心市政團對上任: \(res.candidates)")
+    }
+
+    func testLegacySmashedUserLexiconHealedOnLoad() throws {
+        // Reproduce the exact legacy user_lexicon.json conditions that caused 新市政團隊上任 -> 心市政團對上任
+        let legacyJSON = """
+        {
+          "version": 2,
+          "isLearningPaused": false,
+          "userWords": {
+            "市政": { "word": "市政", "syllablesRaw": ["ㄕˋ", "ㄓㄥˋ"], "count": 6, "lastUsed": "2026-12-26T03:28:52Z", "userCost": 1.924 },
+            "團隊": { "word": "團隊", "syllablesRaw": ["ㄊㄨㄢˊ", "ㄉㄨㄟˋ"], "count": 6, "lastUsed": "2026-12-26T03:28:52Z", "userCost": 1.924 },
+            "上任": { "word": "上任", "syllablesRaw": ["ㄕㄤˋ", "ㄖㄣˋ"], "count": 3, "lastUsed": "2026-12-26T03:28:52Z", "userCost": 2.176 }
+          },
+          "pendingWords": {},
+          "contextualHomophones": {},
+          "globalHomophones": {
+            "ㄒㄧㄣ": { "新": 16, "心": 2, "欣": 2 },
+            "ㄊㄨㄢˊ": { "團": 3 },
+            "ㄉㄨㄟˋ": { "對": 9, "隊": 1 }
+          },
+          "recentHomophones": {},
+          "bigramCounts": {
+            "新|市政": 3,
+            "市政|團隊": 3,
+            "團隊|上任": 1,
+            "新市政|團隊": 3,
+            "市政團隊|上任": 1
+          },
+          "lastModified": "2026-12-26T03:28:52Z"
+        }
+        """
+        try legacyJSON.data(using: .utf8)!.write(to: tempLexiconURL)
+
+        let engine = makeCleanProductionEngine()
+        let res = engine.decode(zhuyin: "ㄒㄧㄣ ㄕˋ ㄓㄥˋ ㄊㄨㄢˊ ㄉㄨㄟˋ ㄕㄤˋ ㄖㄣˋ", topK: 3)
+        XCTAssertEqual(res.bestText, "新市政團隊上任", "Legacy smashed userCost must be healed on load: \(res.candidates)")
+
+        // Pseudo-trigram keys whose prev word is not in vocabulary must not be injected as Viterbi bigrams
+        XCTAssertNil(engine.lexicon.bigramCosts[BigramKey(prev: "新市政", next: "團隊")])
+        XCTAssertNil(engine.lexicon.bigramCosts[BigramKey(prev: "市政團隊", next: "上任")])
+
+        // Boosting an unseen bigram (團隊 -> 上任) must remain strictly cheaper than its own unseen backoff
+        let boostedTrans = engine.lexicon.transitionCost(from: "團隊", to: "上任")
+        let ownBackoff = (engine.lexicon.unigramCosts["上任"] ?? 0) + engine.lexicon.backoffWeight(for: "團隊")
+        XCTAssertLessThan(boostedTrans, ownBackoff)
+    }
 }

@@ -121,17 +121,43 @@ public final class ZhuyinEngine: @unchecked Sendable {
     private func applyUserLexicon(_ uLex: UserLexicon) {
         let snapshot = uLex.data
         let now = Date()
+        let isUnshifted = lexicon.isUnshiftedLogProbScale
 
         // 1. Ingest User Words
+        //    - Words already in the base lexicon receive a bounded relative discount (never overwritten by
+        //      legacy shifted-scale userCost values like 1.92, which would invert seen-bigram vs unseen-backoff costs).
+        //    - Truly OOV words are inserted using a scale-aligned unigram cost.
         for (_, entry) in snapshot.userWords {
             var syllables = [Syllable]()
+            syllables.reserveCapacity(entry.syllablesRaw.count)
             for sRaw in entry.syllablesRaw {
                 if let s = Syllable(parsing: sRaw) {
                     syllables.append(s)
                 }
             }
-            if !syllables.isEmpty {
-                let cost = entry.userCost ?? max(1.2, 2.5 - log(Double(entry.count + 1)))
+            guard !syllables.isEmpty else { continue }
+
+            if let baseCost = lexicon.baseUnigramCost(for: entry.word) {
+                let decay = UserLexicon.decayFactor(lastUsed: entry.lastUsed, now: now)
+                let discount = ModelBlender.computeKnownWordDiscount(count: entry.count) * decay
+                lexicon.boostWordCostRelative(word: entry.word, discount: discount, maxDiscount: ModelBlender.maxKnownWordDiscount, floor: 1.8)
+                let adjustedCost = lexicon.unigramCosts[entry.word] ?? baseCost
+                if trie.containsWord(entry.word, for: syllables) {
+                    trie.updateWordCost(entry.word, for: syllables, newCost: adjustedCost)
+                } else {
+                    let altEntry = WordEntry(word: entry.word, syllables: syllables, unigramCost: adjustedCost)
+                    lexicon.addEntry(altEntry)
+                    trie.insertOrUpdate(altEntry)
+                }
+            } else {
+                let computedCost = ModelBlender.computeUnigramCost(count: entry.count, isUnshiftedScale: isUnshifted)
+                let cost: Double
+                if let saved = entry.userCost {
+                    // Heal legacy shifted-scale OOV costs (< costFloor) when running on an unshifted -ln(P) lexicon.
+                    cost = (isUnshifted && saved < ModelBlender.costFloor) ? computedCost : saved
+                } else {
+                    cost = computedCost
+                }
                 let wordEntry = WordEntry(word: entry.word, syllables: syllables, unigramCost: cost)
                 lexicon.addEntry(wordEntry)
                 trie.insertOrUpdate(wordEntry)
@@ -143,7 +169,8 @@ public final class ZhuyinEngine: @unchecked Sendable {
         // so full-sentence Viterbi uses a gentle bounded relative discount to prevent a single click
         // (e.g. picking 越 once) from globally hijacking a high-frequency character (e.g. 月 in 5月18日).
         for (sylRaw, wordsMap) in snapshot.globalHomophones {
-            let decay = UserLexicon.decayFactor(lastUsed: snapshot.globalHomophoneLastUsed[sylRaw], now: now)
+            let lastUsed = snapshot.globalHomophoneLastUsed[sylRaw] ?? snapshot.lastModified
+            let decay = UserLexicon.decayFactor(lastUsed: lastUsed, now: now)
             let syl = Syllable(parsing: sylRaw)
             let sylList = (syl != nil) ? [syl!] : nil
             for (word, count) in wordsMap {
@@ -161,31 +188,41 @@ public final class ZhuyinEngine: @unchecked Sendable {
             if parts.count == 2 {
                 let prevWord = parts[0]
                 for (word, count) in wordsMap {
-                    let decay = UserLexicon.decayFactor(lastUsed: snapshot.bigramLastUsed["\(prevWord)|\(word)"], now: now)
+                    let lastUsed = snapshot.bigramLastUsed["\(prevWord)|\(word)"] ?? snapshot.lastModified
+                    let decay = UserLexicon.decayFactor(lastUsed: lastUsed, now: now)
                     let rawDiscount = (count <= 1) ? 0.45 : min(1.6, 0.45 + 0.45 * log(Double(count)))
                     lexicon.boostBigramRelative(prev: prevWord, next: word, discount: rawDiscount * decay, maxDiscount: 1.6, floor: 0.8)
                 }
             }
         }
 
-        // 4. Ingest bigram transitions with bounded relative discount + time decay
+        // 4. Ingest bigram transitions with bounded relative discount + time decay.
+        // Skip legacy concatenated associative-prefix keys whose `prev` does not exist in vocabulary/userWords.
         // A single accidental selection (count == 1) only nudges by 0.45 nats (cannot overturn core words like 是 vs 事),
         // while repeated intentional usage (count >= 2) ramps smoothly up to a capped 1.6 nat preference.
         for (key, count) in snapshot.bigramCounts {
             let parts = key.split(separator: "|", maxSplits: 1).map(String.init)
             if parts.count == 2 {
-                let decay = UserLexicon.decayFactor(lastUsed: snapshot.bigramLastUsed[key], now: now)
+                let prevWord = parts[0]
+                let nextWord = parts[1]
+                guard lexicon.unigramCosts[prevWord] != nil || lexicon.staticLM?.wordID(for: prevWord) != nil else {
+                    continue
+                }
+                let lastUsed = snapshot.bigramLastUsed[key] ?? snapshot.lastModified
+                let decay = UserLexicon.decayFactor(lastUsed: lastUsed, now: now)
                 let rawDiscount = (count <= 1) ? 0.45 : min(1.6, 0.45 + 0.45 * log(Double(count)))
-                lexicon.boostBigramRelative(prev: parts[0], next: parts[1], discount: rawDiscount * decay, maxDiscount: 1.6, floor: 0.8)
+                lexicon.boostBigramRelative(prev: prevWord, next: nextWord, discount: rawDiscount * decay, maxDiscount: 1.6, floor: 0.8)
             }
         }
 
-        // 5. Ingest trigram transitions for Top-K second-pass reranking
+        // 5. Ingest trigram transitions for Top-K second-pass reranking (with time decay)
         for (key, count) in snapshot.trigramCounts {
             let parts = key.split(separator: "|", maxSplits: 2).map(String.init)
             if parts.count == 3 {
+                let lastUsed = snapshot.trigramLastUsed[key] ?? snapshot.lastModified
+                let decay = UserLexicon.decayFactor(lastUsed: lastUsed, now: now)
                 let rawDiscount = (count <= 1) ? 0.45 : min(1.5, 0.45 + 0.4 * log(Double(count)))
-                lexicon.boostTrigramRelative(prev2: parts[0], prev1: parts[1], next: parts[2], discount: rawDiscount, maxDiscount: 1.5, floor: 0.6)
+                lexicon.boostTrigramRelative(prev2: parts[0], prev1: parts[1], next: parts[2], discount: rawDiscount * decay, maxDiscount: 1.5, floor: 0.6)
             }
         }
 
@@ -221,12 +258,30 @@ public final class ZhuyinEngine: @unchecked Sendable {
     public func learnCandidateUserWord(word: String, syllables: [Syllable]) -> Bool {
         guard !word.isEmpty, syllables.count >= 2, syllables.count <= 4 else { return false }
         let rawList = syllables.map { $0.raw }
-        let promoted = userLexicon.recordCandidateUserWord(word: word, syllablesRaw: rawList)
+        let isUnshifted = lexicon.isUnshiftedLogProbScale
+        let cost: Double
+        if let baseCost = lexicon.baseUnigramCost(for: word) {
+            cost = max(1.8, baseCost - ModelBlender.computeKnownWordDiscount(count: 2))
+        } else {
+            cost = ModelBlender.computeUnigramCost(count: 2, isUnshiftedScale: isUnshifted)
+        }
+        let promoted = userLexicon.recordCandidateUserWord(word: word, syllablesRaw: rawList, cost: cost)
         if promoted {
-            let cost = max(1.2, 2.5 - log(3.0))
-            let entry = WordEntry(word: word, syllables: syllables, unigramCost: cost)
-            lexicon.addEntry(entry)
-            trie.insertOrUpdate(entry)
+            if lexicon.baseUnigramCost(for: word) != nil {
+                lexicon.boostWordCostRelative(word: word, discount: ModelBlender.computeKnownWordDiscount(count: 2), maxDiscount: ModelBlender.maxKnownWordDiscount, floor: 1.8)
+                let adjusted = lexicon.unigramCosts[word] ?? cost
+                if trie.containsWord(word, for: syllables) {
+                    trie.updateWordCost(word, for: syllables, newCost: adjusted)
+                } else {
+                    let entry = WordEntry(word: word, syllables: syllables, unigramCost: adjusted)
+                    lexicon.addEntry(entry)
+                    trie.insertOrUpdate(entry)
+                }
+            } else {
+                let entry = WordEntry(word: word, syllables: syllables, unigramCost: cost)
+                lexicon.addEntry(entry)
+                trie.insertOrUpdate(entry)
+            }
             return true
         }
         return false
@@ -236,11 +291,27 @@ public final class ZhuyinEngine: @unchecked Sendable {
     public func learnUserWord(word: String, syllables: [Syllable]) {
         guard !word.isEmpty, syllables.count >= 2 else { return }
         let rawList = syllables.map { $0.raw }
-        let cost = max(1.2, 2.8 - log(2.0))
-        userLexicon.recordUserWord(word: word, syllablesRaw: rawList, cost: cost)
-        let entry = WordEntry(word: word, syllables: syllables, unigramCost: cost)
-        lexicon.addEntry(entry)
-        trie.insertOrUpdate(entry)
+        let isUnshifted = lexicon.isUnshiftedLogProbScale
+        if let baseCost = lexicon.baseUnigramCost(for: word) {
+            let discount = ModelBlender.computeKnownWordDiscount(count: 1)
+            let cost = max(1.8, baseCost - discount)
+            userLexicon.recordUserWord(word: word, syllablesRaw: rawList, cost: cost)
+            lexicon.boostWordCostRelative(word: word, discount: discount, maxDiscount: ModelBlender.maxKnownWordDiscount, floor: 1.8)
+            let adjusted = lexicon.unigramCosts[word] ?? cost
+            if trie.containsWord(word, for: syllables) {
+                trie.updateWordCost(word, for: syllables, newCost: adjusted)
+            } else {
+                let entry = WordEntry(word: word, syllables: syllables, unigramCost: adjusted)
+                lexicon.addEntry(entry)
+                trie.insertOrUpdate(entry)
+            }
+        } else {
+            let cost = ModelBlender.computeUnigramCost(count: 1, isUnshiftedScale: isUnshifted)
+            userLexicon.recordUserWord(word: word, syllablesRaw: rawList, cost: cost)
+            let entry = WordEntry(word: word, syllables: syllables, unigramCost: cost)
+            lexicon.addEntry(entry)
+            trie.insertOrUpdate(entry)
+        }
     }
 
     /// Learns a bigram transition between consecutive words using bounded relative discounting.

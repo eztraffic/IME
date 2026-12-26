@@ -9,9 +9,13 @@ public struct IngestionAnalysisResult: Sendable {
     public var annotatedTerms: [AnnotatedTerm]
     /// Extracted adjacent word bigram counts: ["prevWord|nextWord": count].
     public let bigramCounts: [String: Int]
+    /// Extracted 3-word trigram counts for TopKReranker: ["prev2|prev1|next": count].
+    public let trigramCounts: [String: Int]
+    /// Multi-word prefix continuation counts for AssociativePredictor: ["prev2prev1|next": count].
+    public let associativePrefixCounts: [String: Int]
     /// Contextual single-character homophone counts: ["prevWord#syllableRaw": [word: count]].
     public let contextualHomophoneDeltas: [String: [String: Int]]
-    /// Global single-character homophone counts: [syllableRaw: [word: count]].
+    /// Global single-character homophone counts (kept empty for bulk article imports to avoid skewing homophone priors).
     public let globalHomophoneDeltas: [String: [String: Int]]
 
     public init(
@@ -20,14 +24,18 @@ public struct IngestionAnalysisResult: Sendable {
         totalCharacterCount: Int,
         annotatedTerms: [AnnotatedTerm],
         bigramCounts: [String: Int],
+        trigramCounts: [String: Int] = [:],
+        associativePrefixCounts: [String: Int] = [:],
         contextualHomophoneDeltas: [String: [String: Int]],
-        globalHomophoneDeltas: [String: [String: Int]]
+        globalHomophoneDeltas: [String: [String: Int]] = [:]
     ) {
         self.sourceName = sourceName
         self.clauseCount = clauseCount
         self.totalCharacterCount = totalCharacterCount
         self.annotatedTerms = annotatedTerms
         self.bigramCounts = bigramCounts
+        self.trigramCounts = trigramCounts
+        self.associativePrefixCounts = associativePrefixCounts
         self.contextualHomophoneDeltas = contextualHomophoneDeltas
         self.globalHomophoneDeltas = globalHomophoneDeltas
     }
@@ -59,19 +67,14 @@ public final class ArticleIngestionPipeline: @unchecked Sendable {
             discoveredTerms: stats.discoveredNewWords,
             knownWordCounts: stats.knownWordCounts,
             annotator: annotator,
-            mode: mode
+            mode: mode,
+            baseLexicon: engine.lexicon
         )
 
-        // Build contextual and global single-character homophone deltas from the segmented corpus
+        // Build contextual single-character homophone deltas from the segmented corpus.
+        // Intentionally do NOT write bulk article single-char counts into `globalHomophones`,
+        // because frequent characters in unrelated sentences (e.g. 對) can tip compound words (e.g. 團隊 -> 團|對).
         var contextualDeltas: [String: [String: Int]] = [:]
-        var globalDeltas: [String: [String: Int]] = [:]
-
-        for (charStr, count) in stats.singleCharCounts where charStr.count == 1 {
-            if let firstChar = charStr.first,
-               let primaryReading = engine.reverseLookup.lookupCharacter(firstChar).first?.syllable {
-                globalDeltas[primaryReading.raw, default: [:]][charStr, default: 0] += count
-            }
-        }
 
         for (prevWord, charMap) in stats.contextualCharCounts {
             for (charStr, count) in charMap where charStr.count == 1 {
@@ -89,8 +92,10 @@ public final class ArticleIngestionPipeline: @unchecked Sendable {
             totalCharacterCount: totalChars,
             annotatedTerms: terms,
             bigramCounts: stats.bigramCounts,
+            trigramCounts: stats.trigramCounts,
+            associativePrefixCounts: stats.associativePrefixCounts,
             contextualHomophoneDeltas: contextualDeltas,
-            globalHomophoneDeltas: globalDeltas
+            globalHomophoneDeltas: [:]
         )
     }
 
@@ -101,6 +106,7 @@ public final class ArticleIngestionPipeline: @unchecked Sendable {
         approvedTerms: [AnnotatedTerm]? = nil
     ) -> IngestionBatch {
         let termsToApply = (approvedTerms ?? analysis.annotatedTerms).filter { $0.isSelected }
+        let isUnshifted = engine.lexicon.isUnshiftedLogProbScale
 
         var wordDeltas: [String: Int] = [:]
         var wordSyllables: [String: [String]] = [:]
@@ -110,7 +116,12 @@ public final class ArticleIngestionPipeline: @unchecked Sendable {
             guard !term.word.isEmpty, !term.selectedSyllables.isEmpty else { continue }
             wordDeltas[term.word, default: 0] += term.count
             wordSyllables[term.word] = term.selectedSyllables.map { $0.raw }
-            wordCosts[term.word] = ModelBlender.computeUnigramCost(count: term.count)
+            if let baseCost = engine.lexicon.baseUnigramCost(for: term.word) {
+                let discount = ModelBlender.computeKnownWordDiscount(count: term.count)
+                wordCosts[term.word] = max(1.8, baseCost - discount)
+            } else {
+                wordCosts[term.word] = ModelBlender.computeUnigramCost(count: term.count, isUnshiftedScale: isUnshifted)
+            }
         }
 
         let batch = IngestionBatch(
@@ -121,6 +132,8 @@ public final class ArticleIngestionPipeline: @unchecked Sendable {
             wordSyllables: wordSyllables,
             wordCosts: wordCosts,
             bigramDeltas: analysis.bigramCounts,
+            trigramDeltas: analysis.trigramCounts,
+            associativePrefixDeltas: analysis.associativePrefixCounts,
             contextualHomophoneDeltas: analysis.contextualHomophoneDeltas,
             globalHomophoneDeltas: analysis.globalHomophoneDeltas
         )

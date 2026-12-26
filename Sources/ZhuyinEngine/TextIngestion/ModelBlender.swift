@@ -10,19 +10,40 @@ public enum ArticleIngestionMode: String, Codable, Sendable {
 
 /// Calculates language model costs, bigram transition discounts, and mode-based filtering thresholds.
 public enum ModelBlender {
-    /// Minimum allowed unigram cost floor for article-learned words to prevent overshadowing core grammar.
-    public static let costFloor: Double = 0.8
-    /// Base unigram cost before logarithmic frequency discount.
-    public static let baseCost: Double = 2.8
-    /// Logarithmic scaling factor alpha in Cost(w) = max(0.8, 2.8 - alpha * ln(count + 1)).
-    public static let alpha: Double = 0.45
+    /// Minimum allowed unigram cost floor for OOV article-learned words on the unshifted `-ln(P)` scale.
+    /// Kept well above core high-frequency characters (e.g. 的=3.66, 是=4.63, 新=6.60).
+    public static let costFloor: Double = 9.0
+    /// Base unigram cost for OOV words on the unshifted `-ln(P)` scale before logarithmic frequency discount.
+    public static let baseCost: Double = 11.5
+    /// Logarithmic scaling factor alpha in Cost(w) = max(costFloor, baseCost - alpha * ln(count + 1)).
+    public static let alpha: Double = 0.55
 
-    /// Computes smoothed unigram cost from occurrence count:
-    /// Cost(w) = max(0.8, 2.8 - 0.45 * ln(count(w) + 1))
-    public static func computeUnigramCost(count: Int) -> Double {
+    /// Maximum bounded discount applied to words already present in the base lexicon.
+    public static let maxKnownWordDiscount: Double = 1.2
+    /// Logarithmic scaling factor for known base-lexicon word boosts.
+    public static let knownWordAlpha: Double = 0.35
+
+    /// Legacy shifted-scale parameters for lightweight mock lexicons (`staticLM == nil`).
+    public static let legacyCostFloor: Double = 1.2
+    public static let legacyBaseCost: Double = 2.5
+    public static let legacyAlpha: Double = 0.45
+
+    /// Computes smoothed unigram cost for an OOV word from occurrence count, aligned to the lexicon's cost scale.
+    public static func computeUnigramCost(count: Int, isUnshiftedScale: Bool = true) -> Double {
         let safeCount = max(1, count)
-        let discounted = baseCost - alpha * log(Double(safeCount) + 1.0)
-        return max(costFloor, discounted)
+        if isUnshiftedScale {
+            let discounted = baseCost - alpha * log(Double(safeCount) + 1.0)
+            return max(costFloor, discounted)
+        } else {
+            let discounted = legacyBaseCost - legacyAlpha * log(Double(safeCount) + 1.0)
+            return max(legacyCostFloor, discounted)
+        }
+    }
+
+    /// Computes the bounded relative discount for a known base-lexicon word from its observed count.
+    public static func computeKnownWordDiscount(count: Int) -> Double {
+        let safeCount = max(1, count)
+        return min(maxKnownWordDiscount, knownWordAlpha * log(Double(safeCount) + 1.0))
     }
 
     /// Computes bigram transition discount from observed transition count.
@@ -36,13 +57,15 @@ public enum ModelBlender {
         discoveredTerms: [DiscoveredTerm],
         knownWordCounts: [String: Int],
         annotator: G2PAnnotator,
-        mode: ArticleIngestionMode
+        mode: ArticleIngestionMode,
+        baseLexicon: Lexicon? = nil
     ) -> [AnnotatedTerm] {
+        let isUnshifted = baseLexicon?.isUnshiftedLogProbScale ?? true
         var results: [AnnotatedTerm] = []
 
         // 1. Annotate newly discovered OOV terms
         for item in discoveredTerms {
-            let cost = computeUnigramCost(count: item.count)
+            let cost = computeUnigramCost(count: item.count, isUnshiftedScale: isUnshifted)
             guard var annotated = annotator.annotate(
                 word: item.word,
                 count: item.count,
@@ -73,7 +96,13 @@ public enum ModelBlender {
             .prefix(100)
 
         for (word, count) in sortedKnown {
-            let cost = computeUnigramCost(count: count)
+            let cost: Double
+            if let baseCost = baseLexicon?.baseUnigramCost(for: word) {
+                let discount = computeKnownWordDiscount(count: count)
+                cost = max(1.8, baseCost - discount)
+            } else {
+                cost = computeUnigramCost(count: count, isUnshiftedScale: isUnshifted)
+            }
             guard var annotated = annotator.annotate(
                 word: word,
                 count: count,

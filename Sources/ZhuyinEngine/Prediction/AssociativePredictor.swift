@@ -85,16 +85,25 @@ public final class AssociativePredictor: Sendable {
             results.append(text)
         }
 
-        // Helper: Query user lexicon bigram / trigram counts
+        // Helper: Query user lexicon associative prefix continuations and legacy bigram counts
         func queryUserLexicon(keyPrefix: String) {
             guard let uLex = userLexicon else { return }
             let prefixKey = "\(keyPrefix)|"
-            let userBigrams = uLex.data.bigramCounts
-                .filter { $0.key.hasPrefix(prefixKey) }
-                .sorted(by: { $0.value > $1.value })
-
-            for (pairKey, _) in userBigrams {
+            var combined: [String: Int] = [:]
+            for (pairKey, count) in uLex.data.associativePrefixCounts where pairKey.hasPrefix(prefixKey) {
                 let nextWord = String(pairKey.dropFirst(prefixKey.count))
+                combined[nextWord, default: 0] += count
+            }
+            for (pairKey, count) in uLex.data.bigramCounts where pairKey.hasPrefix(prefixKey) {
+                let nextWord = String(pairKey.dropFirst(prefixKey.count))
+                combined[nextWord, default: 0] += count
+            }
+
+            let sortedCandidates = combined.sorted {
+                if $0.value != $1.value { return $0.value > $1.value }
+                return $0.key < $1.key
+            }
+            for (nextWord, _) in sortedCandidates {
                 appendCandidate(nextWord)
                 if results.count >= maxCount { return }
             }

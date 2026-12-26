@@ -56,6 +56,10 @@ public struct IngestionBatch: Codable, Sendable, Hashable, Identifiable {
     public let wordCosts: [String: Double]
     /// Bigram transition deltas applied in this batch: ["prevWord|nextWord": countDelta]
     public let bigramDeltas: [String: Int]
+    /// Trigram transition deltas applied in this batch: ["prev2|prev1|next": countDelta]
+    public let trigramDeltas: [String: Int]
+    /// Associative prefix continuation deltas applied in this batch: ["prev2prev1|next": countDelta]
+    public let associativePrefixDeltas: [String: Int]
     /// Contextual homophone deltas: ["prevWord#syllableRaw": [word: countDelta]]
     public let contextualHomophoneDeltas: [String: [String: Int]]
     /// Global homophone deltas: [syllableRaw: [word: countDelta]]
@@ -69,6 +73,8 @@ public struct IngestionBatch: Codable, Sendable, Hashable, Identifiable {
         wordSyllables: [String: [String]],
         wordCosts: [String: Double] = [:],
         bigramDeltas: [String: Int],
+        trigramDeltas: [String: Int] = [:],
+        associativePrefixDeltas: [String: Int] = [:],
         contextualHomophoneDeltas: [String: [String: Int]] = [:],
         globalHomophoneDeltas: [String: [String: Int]] = [:]
     ) {
@@ -79,8 +85,39 @@ public struct IngestionBatch: Codable, Sendable, Hashable, Identifiable {
         self.wordSyllables = wordSyllables
         self.wordCosts = wordCosts
         self.bigramDeltas = bigramDeltas
+        self.trigramDeltas = trigramDeltas
+        self.associativePrefixDeltas = associativePrefixDeltas
         self.contextualHomophoneDeltas = contextualHomophoneDeltas
         self.globalHomophoneDeltas = globalHomophoneDeltas
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case sourceName
+        case timestamp
+        case wordDeltas
+        case wordSyllables
+        case wordCosts
+        case bigramDeltas
+        case trigramDeltas
+        case associativePrefixDeltas
+        case contextualHomophoneDeltas
+        case globalHomophoneDeltas
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.sourceName = try container.decode(String.self, forKey: .sourceName)
+        self.timestamp = try container.decode(Date.self, forKey: .timestamp)
+        self.wordDeltas = try container.decode([String: Int].self, forKey: .wordDeltas)
+        self.wordSyllables = try container.decode([String: [String]].self, forKey: .wordSyllables)
+        self.wordCosts = try container.decodeIfPresent([String: Double].self, forKey: .wordCosts) ?? [:]
+        self.bigramDeltas = try container.decode([String: Int].self, forKey: .bigramDeltas)
+        self.trigramDeltas = try container.decodeIfPresent([String: Int].self, forKey: .trigramDeltas) ?? [:]
+        self.associativePrefixDeltas = try container.decodeIfPresent([String: Int].self, forKey: .associativePrefixDeltas) ?? [:]
+        self.contextualHomophoneDeltas = try container.decodeIfPresent([String: [String: Int]].self, forKey: .contextualHomophoneDeltas) ?? [:]
+        self.globalHomophoneDeltas = try container.decodeIfPresent([String: [String: Int]].self, forKey: .globalHomophoneDeltas) ?? [:]
     }
 }
 
@@ -109,6 +146,10 @@ public struct UserLexiconData: Codable, Sendable {
     public var rightContextualHomophones: [String: [String: Int]] = [:]
     /// Trigram transition counts: ["prev2|prev1|next": count]
     public var trigramCounts: [String: Int] = [:]
+    /// Last-used timestamp for trigram transitions (used for time decay).
+    public var trigramLastUsed: [String: Date] = [:]
+    /// Multi-word prefix continuation counts exclusively for associative prediction: ["prev2prev1|next": count]
+    public var associativePrefixCounts: [String: Int] = [:]
     /// Mild negative-feedback counts when user actively overrides a predicted word: ["prevWord|rejectedWord": count]
     public var overridePenalties: [String: Int] = [:]
     /// History of article ingestion batches for one-click rollback.
@@ -131,6 +172,8 @@ public struct UserLexiconData: Codable, Sendable {
         case globalHomophoneLastUsed
         case rightContextualHomophones
         case trigramCounts
+        case trigramLastUsed
+        case associativePrefixCounts
         case overridePenalties
         case batchHistory
         case lastModified
@@ -150,6 +193,8 @@ public struct UserLexiconData: Codable, Sendable {
         self.globalHomophoneLastUsed = try container.decodeIfPresent([String: Date].self, forKey: .globalHomophoneLastUsed) ?? [:]
         self.rightContextualHomophones = try container.decodeIfPresent([String: [String: Int]].self, forKey: .rightContextualHomophones) ?? [:]
         self.trigramCounts = try container.decodeIfPresent([String: Int].self, forKey: .trigramCounts) ?? [:]
+        self.trigramLastUsed = try container.decodeIfPresent([String: Date].self, forKey: .trigramLastUsed) ?? [:]
+        self.associativePrefixCounts = try container.decodeIfPresent([String: Int].self, forKey: .associativePrefixCounts) ?? [:]
         self.overridePenalties = try container.decodeIfPresent([String: Int].self, forKey: .overridePenalties) ?? [:]
         self.batchHistory = try container.decodeIfPresent([IngestionBatch].self, forKey: .batchHistory) ?? []
         self.lastModified = try container.decodeIfPresent(Date.self, forKey: .lastModified) ?? Date()
@@ -309,9 +354,11 @@ public final class UserLexicon: @unchecked Sendable {
         }
 
         guard !data.isLearningPaused else { return }
+        let now = Date()
         let key = "\(prev2)|\(prev1)|\(next)"
         data.trigramCounts[key, default: 0] += 1
-        data.lastModified = Date()
+        data.trigramLastUsed[key] = now
+        data.lastModified = now
     }
 
     /// Records mild negative feedback when the user actively overrides a predicted `rejected` word after `prev`.
@@ -513,6 +560,17 @@ public final class UserLexicon: @unchecked Sendable {
         }
         for key in trigramKeysToRemove {
             data.trigramCounts.removeValue(forKey: key)
+            data.trigramLastUsed.removeValue(forKey: key)
+            modified = true
+        }
+
+        // 1b-ii. Remove associative prefix continuations involving `word`
+        let assocKeysToRemove = data.associativePrefixCounts.keys.filter { key in
+            let parts = key.split(separator: "|", maxSplits: 1).map(String.init)
+            return parts.count == 2 && (parts[0] == word || parts[1] == word)
+        }
+        for key in assocKeysToRemove {
+            data.associativePrefixCounts.removeValue(forKey: key)
             modified = true
         }
 
@@ -757,6 +815,16 @@ public final class UserLexicon: @unchecked Sendable {
             for (key, count) in imported.trigramCounts {
                 data.trigramCounts[key, default: 0] += count
             }
+            for (key, dt) in imported.trigramLastUsed {
+                if let existing = data.trigramLastUsed[key] {
+                    data.trigramLastUsed[key] = max(existing, dt)
+                } else {
+                    data.trigramLastUsed[key] = dt
+                }
+            }
+            for (key, count) in imported.associativePrefixCounts {
+                data.associativePrefixCounts[key, default: 0] += count
+            }
             for (key, count) in imported.overridePenalties {
                 data.overridePenalties[key, default: 0] += count
             }
@@ -794,7 +862,7 @@ public final class UserLexicon: @unchecked Sendable {
             if var existing = data.userWords[word] {
                 existing.count += delta
                 existing.lastUsed = max(existing.lastUsed, batch.timestamp)
-                let newCost = ModelBlender.computeUnigramCost(count: existing.count)
+                let newCost = batch.wordCosts[word] ?? ModelBlender.computeUnigramCost(count: existing.count)
                 if let prevCost = existing.userCost {
                     existing.userCost = min(prevCost, newCost)
                 } else {
@@ -814,9 +882,29 @@ public final class UserLexicon: @unchecked Sendable {
             }
         }
 
-        // 2. Apply bigram deltas
+        // 2. Apply bigram deltas (with timestamps so time decay applies to ingested data)
         for (key, delta) in batch.bigramDeltas where delta > 0 {
             data.bigramCounts[key, default: 0] += delta
+            if let existing = data.bigramLastUsed[key] {
+                data.bigramLastUsed[key] = max(existing, batch.timestamp)
+            } else {
+                data.bigramLastUsed[key] = batch.timestamp
+            }
+        }
+
+        // 2b. Apply trigram deltas (for TopKReranker, with timestamps)
+        for (key, delta) in batch.trigramDeltas where delta > 0 {
+            data.trigramCounts[key, default: 0] += delta
+            if let existing = data.trigramLastUsed[key] {
+                data.trigramLastUsed[key] = max(existing, batch.timestamp)
+            } else {
+                data.trigramLastUsed[key] = batch.timestamp
+            }
+        }
+
+        // 2c. Apply associative prefix continuation deltas (for AssociativePredictor only)
+        for (key, delta) in batch.associativePrefixDeltas where delta > 0 {
+            data.associativePrefixCounts[key, default: 0] += delta
         }
 
         // 3. Apply contextual homophone deltas
@@ -830,14 +918,23 @@ public final class UserLexicon: @unchecked Sendable {
             }
         }
 
-        // 4. Apply global homophone deltas
+        // 4. Apply global homophone deltas (backward compatibility; with timestamps)
         for (sylRaw, wordMap) in batch.globalHomophoneDeltas {
             var current = data.globalHomophones[sylRaw] ?? [:]
+            var added = false
             for (word, delta) in wordMap where delta > 0 {
                 current[word, default: 0] += delta
+                added = true
             }
             if !current.isEmpty {
                 data.globalHomophones[sylRaw] = current
+                if added {
+                    if let existing = data.globalHomophoneLastUsed[sylRaw] {
+                        data.globalHomophoneLastUsed[sylRaw] = max(existing, batch.timestamp)
+                    } else {
+                        data.globalHomophoneLastUsed[sylRaw] = batch.timestamp
+                    }
+                }
             }
         }
 
@@ -874,14 +971,40 @@ public final class UserLexicon: @unchecked Sendable {
             }
         }
 
-        // 2. Subtract bigram deltas
+        // 2. Subtract bigram deltas and clean up timestamps when removed
         for (key, delta) in batch.bigramDeltas where delta > 0 {
             if let current = data.bigramCounts[key] {
                 let remaining = current - delta
                 if remaining <= 0 {
                     data.bigramCounts.removeValue(forKey: key)
+                    data.bigramLastUsed.removeValue(forKey: key)
                 } else {
                     data.bigramCounts[key] = remaining
+                }
+            }
+        }
+
+        // 2b. Subtract trigram deltas and clean up timestamps when removed
+        for (key, delta) in batch.trigramDeltas where delta > 0 {
+            if let current = data.trigramCounts[key] {
+                let remaining = current - delta
+                if remaining <= 0 {
+                    data.trigramCounts.removeValue(forKey: key)
+                    data.trigramLastUsed.removeValue(forKey: key)
+                } else {
+                    data.trigramCounts[key] = remaining
+                }
+            }
+        }
+
+        // 2c. Subtract associative prefix continuation deltas
+        for (key, delta) in batch.associativePrefixDeltas where delta > 0 {
+            if let current = data.associativePrefixCounts[key] {
+                let remaining = current - delta
+                if remaining <= 0 {
+                    data.associativePrefixCounts.removeValue(forKey: key)
+                } else {
+                    data.associativePrefixCounts[key] = remaining
                 }
             }
         }
@@ -906,7 +1029,7 @@ public final class UserLexicon: @unchecked Sendable {
             }
         }
 
-        // 4. Subtract global homophone deltas
+        // 4. Subtract global homophone deltas and clean up timestamps when emptied
         for (sylRaw, wordMap) in batch.globalHomophoneDeltas {
             guard var current = data.globalHomophones[sylRaw] else { continue }
             for (word, delta) in wordMap where delta > 0 {
@@ -921,6 +1044,7 @@ public final class UserLexicon: @unchecked Sendable {
             }
             if current.isEmpty {
                 data.globalHomophones.removeValue(forKey: sylRaw)
+                data.globalHomophoneLastUsed.removeValue(forKey: sylRaw)
             } else {
                 data.globalHomophones[sylRaw] = current
             }

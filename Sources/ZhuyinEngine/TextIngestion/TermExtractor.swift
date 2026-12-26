@@ -33,6 +33,10 @@ public struct ExtractedCorpusStats: Sendable {
     public let singleCharCounts: [String: Int]
     /// Adjacent word transition counts: ["prevWord|nextWord": count].
     public let bigramCounts: [String: Int]
+    /// 3-word trigram transition counts for TopKReranker: ["prev2|prev1|next": count].
+    public let trigramCounts: [String: Int]
+    /// Multi-word prefix continuation counts for AssociativePredictor: ["prev2prev1|next": count].
+    public let associativePrefixCounts: [String: Int]
     /// Contextual single-character counts given the immediately preceding word: ["prevWord": ["char": count]].
     public let contextualCharCounts: [String: [String: Int]]
     /// Newly discovered 2..4 character OOV terms sorted by descending quality score.
@@ -43,6 +47,8 @@ public struct ExtractedCorpusStats: Sendable {
         knownWordCounts: [String: Int],
         singleCharCounts: [String: Int],
         bigramCounts: [String: Int],
+        trigramCounts: [String: Int] = [:],
+        associativePrefixCounts: [String: Int] = [:],
         contextualCharCounts: [String: [String: Int]],
         discoveredNewWords: [DiscoveredTerm]
     ) {
@@ -50,6 +56,8 @@ public struct ExtractedCorpusStats: Sendable {
         self.knownWordCounts = knownWordCounts
         self.singleCharCounts = singleCharCounts
         self.bigramCounts = bigramCounts
+        self.trigramCounts = trigramCounts
+        self.associativePrefixCounts = associativePrefixCounts
         self.contextualCharCounts = contextualCharCounts
         self.discoveredNewWords = discoveredNewWords
     }
@@ -94,6 +102,8 @@ public final class TermExtractor: @unchecked Sendable {
                 knownWordCounts: [:],
                 singleCharCounts: [:],
                 bigramCounts: [:],
+                trigramCounts: [:],
+                associativePrefixCounts: [:],
                 contextualCharCounts: [:],
                 discoveredNewWords: []
             )
@@ -111,6 +121,7 @@ public final class TermExtractor: @unchecked Sendable {
         // Build temporary cost map for newly discovered OOV terms so Phase 2 segmentation recognizes them as whole words.
         // Skip lower-count superstrings (e.g. "天陳小明" count=3 wrapping "陳小明" count=5) so accidental edge glue
         // does not slice legitimate dictionary words (like "今天", "昨天", "明天") during segmentation.
+        let isUnshifted = lexicon.isUnshiftedLogProbScale
         var customWordCosts: [String: Double] = [:]
         for term in discovered {
             let wrapsMoreFrequentTerm = discovered.contains { other in
@@ -119,7 +130,7 @@ public final class TermExtractor: @unchecked Sendable {
                 term.word.contains(other.word)
             }
             if wrapsMoreFrequentTerm { continue }
-            let estimatedCost = max(1.2, 2.8 - 0.45 * log(Double(term.count) + 1.0))
+            let estimatedCost = ModelBlender.computeUnigramCost(count: term.count, isUnshiftedScale: isUnshifted)
             customWordCosts[term.word] = estimatedCost
         }
 
@@ -130,6 +141,8 @@ public final class TermExtractor: @unchecked Sendable {
         var knownWordCounts: [String: Int] = [:]
         var singleCharCounts: [String: Int] = [:]
         var bigramCounts: [String: Int] = [:]
+        var trigramCounts: [String: Int] = [:]
+        var associativePrefixCounts: [String: Int] = [:]
         var contextualCharCounts: [String: [String: Int]] = [:]
 
         let discoveredSet = Set(discovered.map { $0.word })
@@ -154,13 +167,16 @@ public final class TermExtractor: @unchecked Sendable {
                     let bigramKey = "\(prev)|\(w)"
                     bigramCounts[bigramKey, default: 0] += 1
 
-                    // Multi-word contextual trigrams for long context associative prediction
+                    // Separate real 3-word trigrams (for TopKReranker) from concatenated prefix keys (for AssociativePredictor)
                     if i >= 2 {
                         let prev2 = words[i - 2]
+                        let triKey = "\(prev2)|\(prev)|\(w)"
+                        trigramCounts[triKey, default: 0] += 1
+
                         let combined = prev2 + prev
                         if combined.count >= 2 && combined.count <= 6 {
-                            let trigramKey = "\(combined)|\(w)"
-                            bigramCounts[trigramKey, default: 0] += 1
+                            let assocKey = "\(combined)|\(w)"
+                            associativePrefixCounts[assocKey, default: 0] += 1
                         }
                     }
 
@@ -178,6 +194,8 @@ public final class TermExtractor: @unchecked Sendable {
             knownWordCounts: knownWordCounts,
             singleCharCounts: singleCharCounts,
             bigramCounts: bigramCounts,
+            trigramCounts: trigramCounts,
+            associativePrefixCounts: associativePrefixCounts,
             contextualCharCounts: contextualCharCounts,
             discoveredNewWords: discovered
         )
@@ -229,7 +247,8 @@ public final class TermExtractor: @unchecked Sendable {
                 } else {
                     // Slight structural preference for multi-character words over fragmented single characters
                     let lengthBonus = (len >= 2) ? (Double(len - 1) * 1.6) : 0.0
-                    transCost = max(0.5, uCost + lexicon.backoffPenalty - lengthBonus)
+                    let alpha = (prevWord == Lexicon.sentenceStart) ? 0.0 : lexicon.backoffWeight(for: prevWord)
+                    transCost = max(0.5, uCost + alpha - lengthBonus)
                 }
 
                 let candidateCost = dpCost[i] + transCost

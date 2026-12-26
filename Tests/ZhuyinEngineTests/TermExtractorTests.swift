@@ -32,5 +32,10 @@ final class TermExtractorTests: XCTestCase {
 
         // Verify bigram transitions involving the newly segmented term are also captured
         XCTAssertGreaterThanOrEqual(stats.bigramCounts["今天|陳小明"] ?? 0, 1)
+
+        // Verify pseudo-trigram concatenated prefix keys are separated from decoder bigramCounts
+        XCTAssertNil(stats.bigramCounts["今天陳小明|去"])
+        XCTAssertGreaterThanOrEqual(stats.associativePrefixCounts["今天陳小明|去"] ?? 0, 1)
+        XCTAssertGreaterThanOrEqual(stats.trigramCounts["今天|陳小明|去"] ?? 0, 1)
     }
 }

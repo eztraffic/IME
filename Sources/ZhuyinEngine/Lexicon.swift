@@ -204,6 +204,11 @@ public final class Lexicon: @unchecked Sendable {
     /// Optional compact CSR-backed static language model loaded from `ZYLX` v2 binary files.
     public let staticLM: StaticLanguageModel?
 
+    /// Whether unigram/bigram costs are on the unshifted `-ln(P)` scale (true for ZYLX v2 production lexicons).
+    public var isUnshiftedLogProbScale: Bool {
+        return staticLM != nil
+    }
+
     /// Default penalty added to unigram cost when a bigram transition and per-word backoff weight are missing.
     public var backoffPenalty: Double = 3.5
 
@@ -428,7 +433,15 @@ public final class Lexicon: @unchecked Sendable {
         overridePenalties[key] = max(overridePenalties[key] ?? 0.0, penalty)
     }
 
+    /// Returns the clean baseline unigram cost for `word` prior to dynamic user learning adjustments, if present.
+    @inline(__always)
+    public func baseUnigramCost(for word: String) -> Double? {
+        return baseUnigramCosts[word]
+    }
+
     /// Computes the clean baseline transition cost before dynamic user boosts (avoiding any hardcoded 4.0 cliff).
+    /// When no static bigram exists, uses the current bounded `unigramCosts[next]` so a learned bigram
+    /// can never be priced higher than its own unseen backoff transition.
     private func baselineBigramCost(prev: String, next: String) -> Double {
         let key = BigramKey(prev: prev, next: next)
         if let base = baseBigramCosts[key] {
@@ -437,7 +450,7 @@ public final class Lexicon: @unchecked Sendable {
         if let staticCost = staticLM?.bigramCost(from: prev, to: next) {
             return staticCost
         }
-        let unigram = baseUnigramCosts[next] ?? unigramCosts[next] ?? oovCost
+        let unigram = unigramCosts[next] ?? baseUnigramCosts[next] ?? oovCost
         return unigram + backoffWeight(for: prev)
     }
 

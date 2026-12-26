@@ -60,7 +60,7 @@ final class AssociativePredictionTests: XCTestCase {
     }
 
     func testUserBigramPriorityBoost() {
-        let prodEngine = ZhuyinEngine.production()
+        let prodEngine = ZhuyinEngine.production(userLexiconURL: tempLexiconURL)
 
         // Learn custom bigram: "台灣" -> "科技"
         prodEngine.userLexicon.recordBigram(prev: "台灣", next: "科技")
@@ -154,7 +154,7 @@ final class AssociativePredictionTests: XCTestCase {
     }
 
     func testArticleIngestionTrigramLearning() {
-        let prodEngine = ZhuyinEngine.production()
+        let prodEngine = ZhuyinEngine.production(userLexiconURL: tempLexiconURL)
         let pipeline = ArticleIngestionPipeline(engine: prodEngine)
 
         // Ingest article text with recurring multi-word collocations
@@ -166,7 +166,7 @@ final class AssociativePredictionTests: XCTestCase {
         let analysis = pipeline.analyze(text: sampleArticle, sourceName: "測試文章", mode: .autoImport)
         pipeline.commit(analysis: analysis)
 
-        // Verify multi-word trigram learned from ingestion
+        // Verify multi-word associative prefix continuation learned from ingestion (and separated from bigramCounts)
         let candIngested = prodEngine.associativePhrases(after: "今天天氣", maxCount: 9)
         XCTAssertFalse(candIngested.isEmpty)
         XCTAssertTrue(candIngested.contains("真好") || candIngested.contains("很好"))

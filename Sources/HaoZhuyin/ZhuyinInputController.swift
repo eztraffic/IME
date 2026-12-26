@@ -1594,8 +1594,8 @@ public final class ZhuyinInputController: IMKInputController {
     public override func menu() -> NSMenu! {
         let menu = NSMenu()
 
-        // 1. Version title (simplified to "好注音 V1.0.4")
-        let titleItem = NSMenuItem(title: "好注音 V1.0.4", action: nil, keyEquivalent: "")
+        // 1. Version title (simplified to "好注音 V1.0.5")
+        let titleItem = NSMenuItem(title: "好注音 V1.0.5", action: nil, keyEquivalent: "")
         titleItem.isEnabled = false
         menu.addItem(titleItem)
 

@@ -79,6 +79,17 @@ public final class Trie: @unchecked Sendable {
         traverse(node: root)
     }
 
+    /// Returns true if an entry for `word` exists at the exact `syllables` path.
+    public func containsWord(_ word: String, for syllables: [Syllable]) -> Bool {
+        guard !syllables.isEmpty else { return false }
+        var current = root
+        for syllable in syllables {
+            guard let next = current.children[syllable] else { return false }
+            current = next
+        }
+        return current.entries.contains { $0.word == word }
+    }
+
     /// Removes a word entry at the given syllable path, or restores it to a baseline entry if provided.
     public func removeOrRestore(word: String, syllables: [Syllable], restoredEntry: WordEntry? = nil) {
         guard !syllables.isEmpty else { return }

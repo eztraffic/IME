@@ -183,6 +183,12 @@ IME/
 
 ## 📝 版本更新紀錄
 
+### V1.0.5 (2026-12-26)
+- **修復個人詞庫與文章匯入之概率尺度倒置**：`ModelBlender`、`TermExtractor`、`Engine` 對齊未偏移 `-ln(P)` 尺度（OOV 基準 `11.5`、下限 `9.0`）；對已存在於基礎詞庫的詞改採有界相對折扣（上限 `1.2 nats`），並於載入時自動修復舊版 `user_lexicon.json` 中偏低的 `userCost`，解決「新市政團隊上任」誤辨識為「心市政團對上任」等問題。
+- **修正 Bigram Baseline 與時間衰減**：`baselineBigramCost` 在無靜態 Bigram 時改採當前有界 `unigramCosts`，避免已學習搭配反而比 Backoff 更貴；`applyIngestionBatch` 與 `recordTrigram` 補寫 `bigramLastUsed`／`trigramLastUsed`／`globalHomophoneLastUsed`，`rollbackBatch` 同步清理。
+- **防止批量文章污染與分離聯想鍵**：文章匯入不再寫入 `globalHomophones`；將 `prev2 + prev|w` 獨立存至 `associativePrefixCounts`、三詞 `prev2|prev1|w` 存至 `trigramCounts` 供 `TopKReranker` 使用，並於解碼載入時忽略無效偽鍵。
+- **回歸測試與測試隔離**：新增「新市政團隊上任」文章匯入及舊版 `user_lexicon.json` 自動修復回歸測試，並隔離 `AssociativePredictionTests` 測試資料以免污染本機詞庫；`TermExtractor.segmentClause` 同步改用 `lexicon.backoffWeight(for:)`。
+
 ### V1.0.4 (2026-12-20)
 - **ZYLX v2 詞庫與統計語言模型升級**：完整納入 McBopomofo 所有 `occ > 0` 詞條（約 **12.5 萬**條，找回「道德經」等被截斷詞彙）與 **710 筆**「一／不」變調本調別名（如「進一步」）；改採未偏移 `-ln P` 並由 **DRCD + UD_Chinese-GSD** 語料訓練 **Interpolated Kneser-Ney Bigram (27.8 萬)** 與 **Trigram (14.9 萬)** 模型。
 - **Top-K 二階段重排 (`TopKReranker`)**：在 Viterbi 產出 Top-K 候選後結合 Trigram LM、搭配詞與右文脈偏好重新排序，於 `UD_Chinese-GSD` 保留測試集上句準確率由 `70.09%` 提升至 `77.3%+`，且 44 句混淆詞回歸測試達成 **100% (44/44)**。
